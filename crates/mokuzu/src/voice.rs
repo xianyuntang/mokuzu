@@ -184,6 +184,7 @@ async fn join(
             frames: frames_tx,
             heard: Arc::clone(heard),
             ended: Arc::clone(ended),
+            stats: Arc::default(),
         };
         for event in [
             CoreEvent::SpeakingStateUpdate,
@@ -544,6 +545,20 @@ struct Listener {
     frames: mpsc::UnboundedSender<Option<Vec<i16>>>,
     heard: Arc<Notify>,
     ended: Arc<Notify>,
+    /// What the last second of the caller's audio was made of, for the debug log.
+    stats: Arc<Mutex<TickStats>>,
+}
+
+// ponytail: debug-only probe for calls that seem to hear speech nobody said at the start;
+// drop once the cause is known.
+/// Ticks of the caller's audio over one second: real packets, ones songbird concealed (Opus PLC
+/// for a missing packet), and silent ones, with the loudest sample.
+#[derive(Default)]
+struct TickStats {
+    ticks: u32,
+    real: u32,
+    concealed: u32,
+    peak: i16,
 }
 
 #[serenity::async_trait]
@@ -565,9 +580,29 @@ impl songbird::EventHandler for Listener {
             }
             EventContext::VoiceTick(tick) => {
                 let ssrc = *self.ssrc.lock().unwrap_or_else(|e| e.into_inner());
-                let pcm = ssrc
-                    .and_then(|ssrc| tick.speaking.get(&ssrc))
-                    .and_then(|data| data.decoded_voice.clone());
+                let data = ssrc.and_then(|ssrc| tick.speaking.get(&ssrc));
+                let pcm = data.and_then(|data| data.decoded_voice.clone());
+                if ssrc.is_some() {
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    stats.ticks += 1;
+                    match data {
+                        Some(data) if data.packet.is_some() => stats.real += 1,
+                        Some(_) if pcm.is_some() => stats.concealed += 1,
+                        _ => {}
+                    }
+                    let peak = pcm.iter().flatten().map(|s| s.saturating_abs()).max();
+                    stats.peak = stats.peak.max(peak.unwrap_or(0));
+                    if stats.ticks == 50 {
+                        tracing::debug!(
+                            real = stats.real,
+                            concealed = stats.concealed,
+                            silent = 50 - stats.real - stats.concealed,
+                            peak = stats.peak,
+                            "caller audio, last second"
+                        );
+                        *stats = TickStats::default();
+                    }
+                }
                 let _ = self.frames.send(pcm);
             }
             EventContext::ClientDisconnect(left) if left.user_id.0 == self.user => {
