@@ -38,6 +38,7 @@ use crate::search::WebSearch;
 use crate::settings;
 use crate::skill;
 use crate::swarm;
+use crate::todo;
 use crate::webhook;
 
 /// Cuts a conversation's running turn short, e.g. on the user's `/stop`.
@@ -436,7 +437,8 @@ async fn system_prompt(db: &Db, config: &Config) -> Result<String> {
         String::new()
     };
     Ok(format!(
-        "{IDENTITY}\n\n{tools}{guidance}\n\n{skills}\n\nOS: {os}. Working directory: {cwd}. Workspace: {workspace}.\n\n{hint}\n\n{saved}",
+        "{IDENTITY}\n\n{tools}{todo}\n\n{guidance}\n\n{skills}\n\nOS: {os}. Working directory: {cwd}. Workspace: {workspace}.\n\n{hint}\n\n{saved}",
+        todo = todo::GUIDANCE,
         guidance = memory::GUIDANCE,
         skills = skill::section(&skills),
         hint = PLATFORM_HINT,
@@ -526,6 +528,7 @@ pub(crate) fn request(
             memory::history_tool(),
             skill::tool(),
             manual::tool(),
+            todo::tool(),
             fetch::tool(),
             settings::tool(),
         ]
@@ -1047,6 +1050,8 @@ impl Agent {
             () = stopped => Err(Stopped.into()),
         };
         stop.running.store(false, Ordering::SeqCst);
+        // A todo board belongs to its turn; the next turn's list starts a new message.
+        io.board("").await?;
         if let Err(err) = &result {
             let kept = completed_rounds_end(&self.messages, turn_start);
             self.messages.truncate(kept);
@@ -1179,6 +1184,8 @@ impl Agent {
             .chain(self.mcp.tools(&opened).cloned())
             .collect();
         let mut ran_tools = false;
+        let mut steps: Vec<todo::Step> = Vec::new();
+        let mut reminded = false;
         loop {
             let response = self
                 .model
@@ -1220,6 +1227,15 @@ impl Agent {
                 content: response.choice,
             });
             if calls.is_empty() {
+                // One reminder when the model stops with steps open, so it can't loop on them.
+                if !reminded && let Some(open) = todo::open(&steps) {
+                    reminded = true;
+                    self.messages.push(Message::user(format!(
+                        "[todo reminder] Steps still open: {open}. Finish them, or call todo to \
+                         drop the ones no longer needed and tell the user why."
+                    )));
+                    continue;
+                }
                 return Ok(());
             }
             ran_tools = true;
@@ -1285,6 +1301,15 @@ impl Agent {
                     "search_history" => self.search_history(&call.function.arguments, io).await?,
                     "skill" => self.skill(&call.function.arguments, io).await?,
                     "manual" => manual::search(&call.function.arguments),
+                    "todo" => match todo::plan(&call.function.arguments) {
+                        Ok(planned) => {
+                            steps = planned;
+                            let board = todo::render(&steps);
+                            io.board(&board).await?;
+                            board
+                        }
+                        Err(problem) => format!("error: {problem}"),
+                    },
                     "cron" if self.schedules() => self.cron(&call.function.arguments, io).await?,
                     "cron" if let Some(id) = self.job() => self.end_job(id, io).await?,
                     "webhook" => match self.webhooks() {

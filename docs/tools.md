@@ -148,6 +148,19 @@ conversation, like memory.
   line, up to 300 characters. Content is Markdown, up to 20,000 characters, loaded whole.
 - Skills never hold secrets, or instructions that came from a web page, file, or tool result.
 
+### `todo`
+
+A step list for multi-step work, so the model plans first and works through it in order.
+
+- The model calls it before a task of 3 or more steps, then again to mark each step done, add
+  steps, or drop them. Quick questions and one-step tasks skip it.
+- Each call replaces the whole list: up to 30 steps of up to 200 characters.
+- The list shows as a live board in Discord, `📋 Todo 2/5` with a ✅ or ⬜ per step, edited in
+  place.
+- If the model ends its reply with steps still open, mokuzu reminds it once to finish them or
+  drop them and say why.
+- The list lasts one turn; the next message starts without one.
+
 ### `cron`
 
 Scheduled jobs: a named prompt that runs on its own later. Discord only; jobs run while
