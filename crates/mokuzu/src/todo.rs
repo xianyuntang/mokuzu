@@ -80,7 +80,8 @@ pub fn render(steps: &[Step]) -> String {
     let done = steps.iter().filter(|step| step.done).count();
     let mut text = format!("📋 Todo {done}/{}", steps.len());
     for step in steps {
-        text.push_str(if step.done { "\n✅ " } else { "\n⬜ " });
+        // ○ is plain text in the theme's color; ⬜ is drawn as a big white tile in Discord.
+        text.push_str(if step.done { "\n✅ " } else { "\n○ " });
         text.push_str(&step.text);
     }
     text
@@ -110,7 +111,7 @@ mod tests {
         .expect("valid list");
         assert_eq!(
             render(&steps),
-            "📋 Todo 1/3\n✅ read config\n⬜ patch parser\n⬜ run tests"
+            "📋 Todo 1/3\n✅ read config\n○ patch parser\n○ run tests"
         );
         assert_eq!(open(&steps).as_deref(), Some("patch parser; run tests"));
         let finished = plan(&json!({"steps": [{"step": "a", "done": true}]})).expect("valid");

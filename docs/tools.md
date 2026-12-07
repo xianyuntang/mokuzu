@@ -155,7 +155,7 @@ A step list for multi-step work, so the model plans first and works through it i
 - The model calls it before a task of 3 or more steps, then again to mark each step done, add
   steps, or drop them. Quick questions and one-step tasks skip it.
 - Each call replaces the whole list: up to 30 steps of up to 200 characters.
-- The list shows as a live board in Discord, `📋 Todo 2/5` with a ✅ or ⬜ per step, edited in
+- The list shows as a live board in Discord, `📋 Todo 2/5` with a ✅ or ○ per step, edited in
   place.
 - If the model ends its reply with steps still open, mokuzu reminds it once to finish them or
   drop them and say why.
