@@ -232,8 +232,8 @@ allowed to talk to it joins one, and the agent answers in that channel's text ch
 
 The bot needs the **Connect** and **Speak** permissions in that voice channel. Discord's voice
 end-to-end encryption (DAVE), which Discord requires, is new in the library mokuzu uses, and a
-join sometimes cannot hear you; mokuzu rejoins on its own when it has not heard you within 15
-seconds, until it can. If it cannot be heard, leave and join again.
+join sometimes cannot hear you. mokuzu cannot tell that from you not having spoken yet, so it
+waits: if it does not answer you, or cannot be heard, leave and join again.
 
 ## Running in the background
 

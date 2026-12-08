@@ -97,8 +97,6 @@ const CHUNK: usize = FRAME * 5;
 const QUIET_TAIL: usize = 150;
 /// Longest an `ask_mokuzu` waits for the agent, approvals included.
 const ASK_LIMIT: Duration = Duration::from_secs(600);
-/// How long a call waits to hear the caller before rejoining.
-const DEAF_LIMIT: Duration = Duration::from_secs(15);
 
 const INSTRUCTIONS: &str = "You are mokuzu, the user's personal assistant, on a Discord voice \
 call with them. Speak {language}, briefly and naturally, as on a phone call. You have no tools, \
@@ -127,9 +125,9 @@ pub fn songbird() -> Arc<Songbird> {
 
 /// Talks with `caller` in voice `channel` until they leave it or `stop` fires, then leaves.
 ///
-/// With Discord's voice encryption (DAVE), a join sometimes never learns which audio stream is the
-/// caller's, so nothing they say gets through (songbird#310). A call that has not heard them
-/// within `DEAF_LIMIT` rejoins, until one does.
+/// The caller's audio stream is only known once they first speak. With Discord's voice encryption
+/// (DAVE) a join sometimes never learns it (songbird#310), which looks the same as a caller who
+/// has not spoken yet, so the call waits either way: `/hangup` and call again.
 pub async fn call(
     voice: Arc<Songbird>,
     config: VoiceSection,
@@ -139,33 +137,25 @@ pub async fn call(
     ask: Ask,
     stop: Arc<Notify>,
 ) -> Result<()> {
-    for attempt in 1.. {
-        let (heard, ended) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let (frames, playback) = join(&voice, guild, channel, caller.id, &heard, &ended).await?;
-        let outcome = tokio::select! {
-            () = stop.notified() => Some(Ok(())),
-            talked = talk(&config, &caller.memory, frames, &playback, &ask, &ended) => Some(talked),
-            Err(_) = tokio::time::timeout(DEAF_LIMIT, heard.notified()) => None,
-        };
-        if let Err(err) = voice.remove(guild).await {
-            tracing::warn!("failed to leave the voice channel: {err:#}");
-        }
-        match outcome {
-            Some(talked) => return talked,
-            None => tracing::warn!(attempt, "voice call cannot hear the caller; rejoining"),
-        }
+    let ended = Arc::new(Notify::new());
+    let (frames, playback) = join(&voice, guild, channel, caller.id, &ended).await?;
+    let talked = tokio::select! {
+        () = stop.notified() => Ok(()),
+        talked = talk(&config, &caller.memory, frames, &playback, &ask, &ended) => talked,
+    };
+    if let Err(err) = voice.remove(guild).await {
+        tracing::warn!("failed to leave the voice channel: {err:#}");
     }
-    Ok(())
+    talked
 }
 
-/// Joins `channel` with a listener for `user` and a track for replies. `heard` fires once their
-/// audio stream is known, `ended` when they leave or the connection drops.
+/// Joins `channel` with a listener for `user` and a track for replies. `ended` fires when they
+/// leave or the connection drops.
 async fn join(
     voice: &Songbird,
     guild: GuildId,
     channel: ChannelId,
     user: u64,
-    heard: &Arc<Notify>,
     ended: &Arc<Notify>,
 ) -> Result<(
     mpsc::UnboundedReceiver<Option<Vec<i16>>>,
@@ -182,7 +172,6 @@ async fn join(
             user,
             ssrc: Arc::new(Mutex::new(None)),
             frames: frames_tx,
-            heard: Arc::clone(heard),
             ended: Arc::clone(ended),
             stats: Arc::default(),
         };
@@ -535,15 +524,13 @@ impl MediaSource for Speaker {
 }
 
 /// Forwards the caller's decoded voice, 20 ms at a time (`None` for a frame they were silent),
-/// fires `heard` once their audio stream is known, and `ended` when they leave or the connection
-/// drops.
+/// and fires `ended` when they leave or the connection drops.
 #[derive(Clone)]
 struct Listener {
     user: u64,
     /// The caller's audio stream, learned from their first speaking update.
     ssrc: Arc<Mutex<Option<u32>>>,
     frames: mpsc::UnboundedSender<Option<Vec<i16>>>,
-    heard: Arc<Notify>,
     ended: Arc<Notify>,
     /// What the last second of the caller's audio was made of, for the debug log.
     stats: Arc<Mutex<TickStats>>,
@@ -575,7 +562,6 @@ impl songbird::EventHandler for Listener {
                     .replace(speaking.ssrc);
                 if known.is_none() {
                     tracing::info!(ssrc = speaking.ssrc, "voice call hears the caller");
-                    self.heard.notify_one();
                 }
             }
             EventContext::VoiceTick(tick) => {

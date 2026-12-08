@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn finds_the_section_with_the_most_words() {
-        let hit = search(&json!({"query": "dave rejoins"}));
+        let hit = search(&json!({"query": "dave encryption"}));
         assert!(hit.starts_with("### Voice calls"), "{hit}");
         assert!(!hit.contains("## Running in the background"));
     }
