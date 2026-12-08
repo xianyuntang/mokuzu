@@ -90,7 +90,9 @@ pub async fn serve(mut config: Config) -> Result<()> {
     if let Some(voice) = &mut config.voice
         && voice.provider == crate::config::VoiceProvider::Xai
     {
-        voice.xai = Some(Arc::new(crate::oauth::Xai::open(&config.path)?));
+        let xai = Arc::new(crate::oauth::Xai::open(&config.path)?);
+        tokio::spawn(Arc::clone(&xai).keep_alive());
+        voice.xai = Some(xai);
     }
     let db = Db::open(&config.database_path)?;
     // MESSAGE_CONTENT is privileged: enable it for the bot in the Developer Portal, or connecting fails.

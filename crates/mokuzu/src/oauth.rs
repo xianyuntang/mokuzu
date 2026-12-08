@@ -337,6 +337,18 @@ impl Xai {
         *tokens = fresh;
         Ok(tokens.access_token.clone())
     }
+
+    /// Renews hourly even with no calls, so the refresh token never sits unused long enough for
+    /// xAI to drop it (an 11-day idle one was rejected).
+    pub async fn keep_alive(self: std::sync::Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            if let Err(error) = self.token().await {
+                tracing::warn!("xAI sign-in renewal failed: {error:#}");
+            }
+        }
+    }
 }
 
 fn xai_web() -> Result<reqwest::Client> {
