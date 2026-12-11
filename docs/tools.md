@@ -280,6 +280,7 @@ also falls back to asking.
 
 ### Long conversations
 
-When a conversation grows past `model.compact_at_tokens`, mokuzu first clears long tool output and
-images from older turns. If that is not enough, it replaces older turns with a summary the model
-writes. The replaced messages stay in the database, and `search_history` can still find them.
+When a conversation grows past `model.compact_at_tokens`, mokuzu replaces every turn except the
+last two with a summary the model writes, always under the same headings: Goal, Constraints,
+Decisions, Progress, Next, Files, Context. A later compaction folds the previous summary into the
+new one. The replaced messages stay in the database, and `search_history` can still find them.

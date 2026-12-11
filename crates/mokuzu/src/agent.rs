@@ -1079,29 +1079,21 @@ impl Agent {
         Ok(())
     }
 
-    /// Once history (plus `prompt`) passes the configured budget, clears long tool output in
-    /// older turns, then summarizes those turns if that wasn't enough, keeping recent whole turns
-    /// verbatim. A failed summary is reported and the turn goes ahead uncompacted.
+    /// Once history (plus `prompt`) passes the configured budget, summarizes every turn but the
+    /// most recent few, which stay verbatim. A failed summary is reported and the turn goes ahead
+    /// uncompacted.
     async fn compact_if_needed(&mut self, prompt: &str, io: &mut impl Io) -> Result<()> {
         let budget = self.config.compact_at_tokens;
-        let fits = |messages: &[Message]| {
-            compact::estimate_tokens(messages) + prompt.chars().count() / 3 <= budget
-        };
-        if fits(&self.messages) {
+        if compact::estimate_tokens(&self.messages) + prompt.chars().count() / 3 <= budget {
             return Ok(());
         }
-        let cut = compact::split_point(&self.messages, budget / 4);
+        let cut = compact::split_point(&self.messages);
         if cut == 0 {
             return Ok(());
         }
         // Compaction drops originals from memory, so they must be in the database (and archived
         // by the rewrite, where search finds them) first.
         self.flush().await?;
-        // Tool output is most of a long history, and clearing it needs no model call.
-        if compact::prune(&mut self.messages[..cut]) && fits(&self.messages) {
-            io.note("🗜️ cleared old tool output").await?;
-            return self.save_all(self.messages.clone()).await;
-        }
         io.note("🗜️ compacting earlier conversation…").await?;
         let mut request = request(
             &self.config,

@@ -1,6 +1,6 @@
-//! Conversation compaction: when history grows past a token budget, long tool output and images in
-//! older turns are cleared first, and if that isn't enough, older turns are replaced by a
-//! model-written summary so requests stay within the model's context window.
+//! Conversation compaction: when history grows past a token budget, every turn but the most recent
+//! `KEEP_TURNS` is replaced by a model-written summary with fixed sections, so requests stay within
+//! the model's context window.
 
 use rig_core::message::{
     AssistantContent, DocumentSourceKind, Message, ToolResultContent, UserContent,
@@ -8,21 +8,35 @@ use rig_core::message::{
 
 /// Instructions for the summarizing request.
 pub const SYSTEM: &str = "\
-You compress conversation history. Summarize the conversation you are given so an assistant can \
-continue it without the original. Keep: the user's goals and requests, decisions and stated \
-preferences, facts learned about the machine and environment (paths, versions, settings), commands \
-run and their important results, errors and how they were resolved, and open tasks or next steps. \
-Drop pleasantries and output that no longer matters. Write in the conversation's language, as \
-concise bullet points under short headings, in under 1500 words. Output only the summary.";
+You compress conversation history so an assistant can continue it without the original. If the \
+conversation begins with an earlier summary, merge it in: carry its content forward, updated by \
+what happened since. Output exactly these seven sections, in this order, each a Markdown heading \
+followed by concise bullet points; write `- none` under a section with nothing to say.
+
+## Goal
+What the user is trying to achieve overall.
+## Constraints
+Requirements, limits and stated preferences to respect.
+## Decisions
+Choices made, and why.
+## Progress
+What has been done: commands run and their important results, errors and how they were resolved.
+## Next
+Open tasks and next steps.
+## Files
+Files, paths and URLs touched or relevant, with what each is for.
+## Context
+Other facts about the machine and environment (versions, settings, accounts) needed to continue.
+
+Keep the headings in English exactly as written; write the bullets in the conversation's language. \
+Drop pleasantries and output that no longer matters. Stay under 1500 words. Output only the summary.";
 
 /// Opens the replacement history; the summary is framed as context, not as a new request.
 const SUMMARY_HEADER: &str = "[Summary of the earlier conversation, written when it was compacted]";
+/// Most recent turns kept verbatim; everything older is summarized.
+const KEEP_TURNS: usize = 2;
 /// Tool output characters kept per result in the transcript sent for summarizing.
 const MAX_TOOL_OUTPUT_CHARS: usize = 2_000;
-/// Older tool output longer than this is cleared before summarizing.
-const PRUNE_ABOVE_CHARS: usize = 200;
-const CLEARED_OUTPUT: &str = "[old tool output cleared to save context]";
-const CLEARED_IMAGE: &str = "[old image cleared to save context]";
 
 /// Rough cost of one image; providers bill by pixels, not by the size of its base64 data.
 const IMAGE_TOKENS: usize = 1_500;
@@ -54,51 +68,25 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
         / 3
 }
 
-/// A user message that starts a turn, as opposed to one carrying tool results.
+/// A user message that starts a turn, as opposed to one carrying tool results or a summary.
 fn starts_turn(message: &Message) -> bool {
-    matches!(message, Message::User { content }
-        if content.iter().all(|c| !matches!(c, UserContent::ToolResult(_))))
+    matches!(message, Message::User { content } if content.iter().all(|c| match c {
+        UserContent::ToolResult(_) => false,
+        UserContent::Text(text) => !text.text().starts_with(SUMMARY_HEADER),
+        _ => true,
+    }))
 }
 
-/// Where to split `messages` so the kept tail is whole turns within `keep_tokens`. Everything before
-/// the returned index gets summarized; it is `messages.len()` when even the last turn is too big.
-pub fn split_point(messages: &[Message], keep_tokens: usize) -> usize {
-    (0..messages.len())
+/// Where to split `messages` so the last `KEEP_TURNS` turns stay verbatim. Everything before the
+/// returned index gets summarized; 0 when there is no older turn to summarize.
+pub fn split_point(messages: &[Message]) -> usize {
+    let starts: Vec<usize> = (0..messages.len())
         .filter(|&i| starts_turn(&messages[i]))
-        .find(|&i| estimate_tokens(&messages[i..]) <= keep_tokens)
-        .unwrap_or(messages.len())
-}
-
-/// Clears long tool output and images in `messages`, the older turns, leaving short results and
-/// all text the user and model wrote. True if anything was cleared.
-pub fn prune(messages: &mut [Message]) -> bool {
-    let mut cleared = false;
-    for message in messages {
-        let Message::User { content } = message else {
-            continue;
-        };
-        for part in content.iter_mut() {
-            match part {
-                UserContent::ToolResult(result) => {
-                    let chars: usize = result
-                        .content
-                        .iter()
-                        .map(|c| c.as_text().map_or(usize::MAX, |t| t.chars().count()))
-                        .fold(0, usize::saturating_add);
-                    if chars > PRUNE_ABOVE_CHARS {
-                        result.content = vec![ToolResultContent::text(CLEARED_OUTPUT)];
-                        cleared = true;
-                    }
-                }
-                UserContent::Image(_) => {
-                    *part = UserContent::text(CLEARED_IMAGE);
-                    cleared = true;
-                }
-                _ => {}
-            }
-        }
+        .collect();
+    match starts.len().checked_sub(KEEP_TURNS) {
+        Some(older) if older > 0 => starts[older],
+        _ => 0,
     }
-    cleared
 }
 
 /// Plain-text rendering of `messages` for the summarizer, with long tool output cut.
@@ -177,39 +165,31 @@ mod tests {
     }
 
     #[test]
-    fn split_point_keeps_whole_recent_turns_within_budget() {
+    fn split_point_keeps_last_turns() {
         let mut messages = Vec::new();
-        messages.extend(turn(&"old ".repeat(300), "a"));
+        messages.extend(turn("old", "a"));
         messages.extend(turn("recent", "b"));
+        assert_eq!(
+            split_point(&messages),
+            0,
+            "nothing older than the kept turns"
+        );
         messages.extend(turn("latest", "c"));
-        let recent = estimate_tokens(&messages[2..]);
-        assert_eq!(split_point(&messages, recent), 2);
-        assert_eq!(split_point(&messages, estimate_tokens(&messages)), 0);
-        assert_eq!(split_point(&messages, 1), messages.len());
+        assert_eq!(split_point(&messages), 2);
     }
 
     #[test]
-    fn prune_clears_only_long_tool_output_and_images() {
-        let result = |text: &str| {
-            UserContent::tool_result("1", "web_search", vec![ToolResultContent::text(text)])
-        };
-        let mut messages = vec![
-            Message::user("keep me"),
-            Message::User {
-                content: vec![result("short"), result(&"x".repeat(PRUNE_ABOVE_CHARS + 1))],
-            },
-            Message::User {
-                content: vec![UserContent::Image(rig_core::message::Image::default())],
-            },
-        ];
-        assert!(prune(&mut messages));
-        let text = transcript(&messages);
-        assert!(text.contains("keep me") && text.contains("short"), "{text}");
-        assert!(
-            text.contains(CLEARED_OUTPUT) && !text.contains("xxx"),
-            "{text}"
+    fn split_point_skips_summary_alone() {
+        let mut messages = summary_messages("s").to_vec();
+        messages.extend(turn("recent", "b"));
+        messages.extend(turn("latest", "c"));
+        assert_eq!(
+            split_point(&messages),
+            0,
+            "re-summarizing the summary alone gains nothing"
         );
-        assert!(!prune(&mut messages), "nothing left to clear");
+        messages.extend(turn("next", "d"));
+        assert_eq!(split_point(&messages), 4);
     }
 
     #[test]
@@ -217,7 +197,7 @@ mod tests {
         let text = transcript(&turn("hi", "hello"));
         assert_eq!(text, "User: hi\n\nAssistant: hello");
         let [summary, ack] = summary_messages(" s ");
-        assert!(starts_turn(&summary));
+        assert!(!starts_turn(&summary));
         assert!(matches!(ack, Message::Assistant { .. }));
     }
 }

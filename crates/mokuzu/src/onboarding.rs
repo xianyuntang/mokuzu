@@ -1763,8 +1763,8 @@ fn help(i: usize) -> (&'static str, &'static str) {
              and max."
         }
         COMPACT_AT => {
-            "When the conversation grows past about this many tokens, old tool output is cleared \
-             and older turns are summarized. Lower it for models with a smaller context window."
+            "When the conversation grows past about this many tokens, all but the last two turns \
+             are summarized. Lower it for models with a smaller context window."
         }
         BROWSER_WIDTH | BROWSER_HEIGHT => {
             "Screen size, in pixels, of the virtual desktop browsers draw on when no monitor is \
