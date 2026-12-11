@@ -938,7 +938,7 @@ mod tests {
     }
 
     fn no_ask() -> Ask {
-        Arc::new(|_| Box::pin(async { Ok(String::new()) }))
+        Arc::new(|_, _| Box::pin(async { Ok(String::new()) }))
     }
 
     #[tokio::test]
@@ -971,7 +971,7 @@ mod tests {
         let (realtime, events) = realtime(7200).await;
         let asked: Arc<Mutex<Vec<String>>> = Arc::default();
         let record = Arc::clone(&asked);
-        let ask: Ask = Arc::new(move |request| {
+        let ask: Ask = Arc::new(move |request, _| {
             lock(&record).push(request);
             Box::pin(async { Ok("好，往左看了".to_owned()) })
         });
@@ -1041,6 +1041,48 @@ mod tests {
             .cloned()
             .expect("output");
         assert_eq!(output["item"]["output"], "好，往左看了");
+    }
+
+    #[tokio::test]
+    async fn a_request_still_running_is_abandoned_when_the_robot_leaves() {
+        /// Marks the request dropped, as the agent's side sees it: its turn then stops.
+        struct Abandoned(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Abandoned {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let (realtime, _) = realtime(7200).await;
+        let (asked, abandoned): (Arc<std::sync::atomic::AtomicBool>, _) =
+            (Arc::default(), Arc::default());
+        let (on_ask, on_drop) = (Arc::clone(&asked), Arc::clone(&abandoned));
+        let ask: Ask = Arc::new(move |_, _| {
+            on_ask.store(true, Ordering::SeqCst);
+            let guard = Abandoned(Arc::clone(&on_drop));
+            Box::pin(async move {
+                let _guard = guard;
+                std::future::pending::<Result<String>>().await
+            })
+        });
+        let (addr, _) = start(&realtime, "http://unused", ask).await;
+        let (out, _) = robot(addr).await;
+        let mut encoder = opus2::Encoder::new(
+            MIC_RATE as u32,
+            opus2::Channels::Mono,
+            opus2::Application::Voip,
+        )
+        .expect("encoder");
+        for frame in tone(MIC_FRAME * 5, MIC_RATE).chunks(MIC_FRAME) {
+            let opus = encoder.encode_vec(frame, 4000).expect("encode");
+            out.send(WsMessage::Binary(opus.into())).expect("send");
+        }
+        until("the request", || asked.load(Ordering::SeqCst)).await;
+        assert!(!abandoned.load(Ordering::SeqCst), "still waited on");
+        out.send(WsMessage::Close(None)).expect("close");
+        until("the request to be abandoned", || {
+            abandoned.load(Ordering::SeqCst)
+        })
+        .await;
     }
 
     #[tokio::test]

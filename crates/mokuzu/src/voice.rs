@@ -23,6 +23,7 @@ use songbird::input::RawAdapter;
 use songbird::input::core::io::MediaSource;
 use songbird::{CoreEvent, Event, EventContext, Songbird};
 use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
@@ -41,6 +42,8 @@ const TRANSCRIBE_MODEL: &str = "gpt-4o-mini-transcribe";
 /// script, which only the agent reads.
 const XAI_TRANSCRIBE_URL: &str = "https://api.x.ai/v1/stt";
 const XAI_TRANSCRIBE_MODEL: &str = "grok-voice-transcribe-2.0";
+/// What transcribes the caller during a call, so `ask_mokuzu` can carry what was said.
+const XAI_REALTIME_TRANSCRIBE_MODEL: &str = "grok-transcribe";
 /// OpenAI rejects audio files over 25 MB; xAI takes up to 500 MB.
 pub const MAX_TRANSCRIBE_BYTES: u32 = 25 * 1024 * 1024;
 
@@ -95,8 +98,10 @@ const CHUNK: usize = FRAME * 5;
 /// Silent frames still sent after the caller stops talking, so turn detection hears them stop.
 // ponytail: 3 s of trailing silence; stream it all the time if turn detection still misses ends.
 const QUIET_TAIL: usize = 150;
-/// Longest an `ask_mokuzu` waits for the agent, approvals included.
+/// Longest an `ask_mokuzu` waits for the agent, approvals included; then its turn is stopped.
 const ASK_LIMIT: Duration = Duration::from_secs(600);
+/// Lines of the call (both sides) sent along with each `ask_mokuzu`.
+const TRANSCRIPT_LINES: usize = 20;
 
 /// The realtime model's instructions on a Discord call; `{language}` is filled in.
 const INSTRUCTIONS: &str = "You are mokuzu, the user's personal assistant, on a Discord voice \
@@ -113,8 +118,10 @@ pub struct Caller {
     pub memory: Vec<String>,
 }
 
-/// Runs one `ask_mokuzu`: hands the request to the agent and returns what it said.
-pub type Ask = Arc<dyn Fn(String) -> BoxFuture<'static, Result<String>> + Send + Sync>;
+/// Runs one `ask_mokuzu` with `(request, prompt)`: the request as the realtime model put it, and
+/// the agent's prompt, which adds what was said earlier in the call. Returns what the agent said.
+/// Dropping the future abandons the request, which stops its turn.
+pub type Ask = Arc<dyn Fn(String, String) -> BoxFuture<'static, Result<String>> + Send + Sync>;
 
 /// The voice manager, decoding what people say to 24 kHz mono.
 pub fn songbird() -> Arc<Songbird> {
@@ -224,7 +231,10 @@ pub(crate) async fn talk(
     write.send(text(&session(config, persona, memory))).await?;
     tracing::info!("voice call connected");
 
-    let (answers_tx, mut answers) = mpsc::unbounded_channel::<(String, String)>();
+    // Asks in flight, aborted when the call ends so their turns stop too.
+    let mut asks: JoinSet<(String, String)> = JoinSet::new();
+    // What both sides said lately, for `ask_mokuzu`.
+    let mut transcript: VecDeque<String> = VecDeque::new();
     let mut chunk: Vec<i16> = Vec::with_capacity(CHUNK);
     let mut quiet = QUIET_TAIL;
     // The server reports a bad key or model as an error event, then closes.
@@ -256,8 +266,8 @@ pub(crate) async fn talk(
                     write.send(text(&json!({"type": "input_audio_buffer.append", "audio": audio}))).await?;
                 }
             }
-            answer = answers.recv() => {
-                let Some((call_id, output)) = answer else { continue };
+            Some(answer) = asks.join_next(), if !asks.is_empty() => {
+                let Ok((call_id, output)) = answer else { continue };
                 let item = json!({
                     "type": "conversation.item.create",
                     "item": {"type": "function_call_output", "call_id": call_id, "output": output},
@@ -279,7 +289,7 @@ pub(crate) async fn talk(
                 if event["type"] == "error" {
                     last_error = event["error"]["message"].as_str().map(str::to_owned);
                 }
-                for reply in handle(&event, playback, ask, &answers_tx) {
+                for reply in handle(&event, playback, ask, &mut asks, &mut transcript) {
                     write.send(text(&reply)).await?;
                 }
             }
@@ -290,8 +300,12 @@ pub(crate) async fn talk(
 }
 
 /// The session: the caller's language and saved facts, the `ask_mokuzu` and `hang_up` tools, PCM
-/// both ways, and turn detection that lets the caller interrupt.
+/// both ways, transcription of the caller, and turn detection that lets the caller interrupt.
 fn session(config: &VoiceSection, persona: &str, memory: &[String]) -> Value {
+    let transcriber = match config.provider {
+        VoiceProvider::Openai => TRANSCRIBE_MODEL,
+        VoiceProvider::Xai => XAI_REALTIME_TRANSCRIBE_MODEL,
+    };
     json!({
         "type": "session.update",
         "session": {
@@ -301,6 +315,7 @@ fn session(config: &VoiceSection, persona: &str, memory: &[String]) -> Value {
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcm", "rate": RATE},
+                    "transcription": {"model": transcriber},
                     "turn_detection": {"type": "semantic_vad"},
                 },
                 "output": {
@@ -353,7 +368,8 @@ fn handle(
     event: &Value,
     playback: &Mutex<Playback>,
     ask: &Ask,
-    answers: &mpsc::UnboundedSender<(String, String)>,
+    asks: &mut JoinSet<(String, String)>,
+    transcript: &mut VecDeque<String>,
 ) -> Vec<Value> {
     let kind = event["type"].as_str().unwrap_or_default();
     if kind != "response.output_audio.delta" {
@@ -382,18 +398,27 @@ fn handle(
             })
             .into_iter()
             .collect(),
+        "conversation.item.input_audio_transcription.completed" => {
+            remember(transcript, "User", &event["transcript"]);
+            Vec::new()
+        }
+        "response.output_audio_transcript.done" => {
+            remember(transcript, "mokuzu", &event["transcript"]);
+            Vec::new()
+        }
         "response.done" => {
-            for call in calls(event) {
-                let (ask, answers) = (Arc::clone(ask), answers.clone());
-                tokio::spawn(async move {
-                    let (call_id, request) = call;
-                    tracing::info!(%request, "voice asks mokuzu");
-                    let output = match tokio::time::timeout(ASK_LIMIT, ask(request)).await {
+            for (call_id, request) in calls(event) {
+                tracing::info!(%request, "voice asks mokuzu");
+                let asked = ask(request.clone(), prompt(&request, transcript));
+                asks.spawn(async move {
+                    let output = match tokio::time::timeout(ASK_LIMIT, asked).await {
                         Ok(Ok(answer)) => answer,
                         Ok(Err(err)) => format!("error: {err:#}"),
-                        Err(_) => "error: mokuzu did not answer in time".to_owned(),
+                        Err(_) => {
+                            "error: mokuzu did not answer in time, so it was stopped".to_owned()
+                        }
                     };
-                    let _ = answers.send((call_id, output));
+                    (call_id, output)
                 });
             }
             Vec::new()
@@ -404,6 +429,30 @@ fn handle(
         }
         _ => Vec::new(),
     }
+}
+
+/// Adds a finished line of the call to `transcript`, keeping the last `TRANSCRIPT_LINES`.
+fn remember(transcript: &mut VecDeque<String>, who: &str, text: &Value) {
+    let text = text.as_str().unwrap_or_default().trim();
+    if text.is_empty() {
+        return;
+    }
+    transcript.push_back(format!("{who}: {text}"));
+    if transcript.len() > TRANSCRIPT_LINES {
+        transcript.pop_front();
+    }
+}
+
+/// The agent's prompt for `request`: the request, then the call so far for context.
+fn prompt(request: &str, transcript: &VecDeque<String>) -> String {
+    if transcript.is_empty() {
+        return request.to_owned();
+    }
+    let lines: Vec<&str> = transcript.iter().map(String::as_str).collect();
+    format!(
+        "{request}\n\n[Earlier in this voice call, for context]\n{}",
+        lines.join("\n")
+    )
 }
 
 /// `ask_mokuzu` calls in a finished response, as `(call_id, request)`.
@@ -661,6 +710,45 @@ mod tests {
             {"type": "function_call", "name": "hang_up", "call_id": "c3", "arguments": "{}"},
         ]}});
         assert!(hangs_up(&bye) && calls(&bye).is_empty());
+    }
+
+    #[tokio::test]
+    async fn asks_carry_the_call_so_far() {
+        let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let record = Arc::clone(&asked);
+        let ask: Ask = Arc::new(move |request, prompt| {
+            record.lock().expect("lock").push((request, prompt));
+            Box::pin(async { Ok("晴天".to_owned()) })
+        });
+        let playback = Mutex::new(Playback::default());
+        let mut asks = JoinSet::new();
+        let mut transcript = VecDeque::new();
+        for event in [
+            json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "我明天要去台中"}),
+            json!({"type": "response.output_audio_transcript.done", "transcript": "好的，路上小心"}),
+            json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": " "}),
+            json!({"type": "response.done", "response": {"output": [
+                {"type": "function_call", "name": "ask_mokuzu", "call_id": "c1",
+                 "arguments": "{\"request\":\"那裡天氣如何\"}"},
+            ]}}),
+        ] {
+            assert!(handle(&event, &playback, &ask, &mut asks, &mut transcript).is_empty());
+        }
+        let answer = asks.join_next().await.expect("one ask").expect("ran");
+        assert_eq!(answer, ("c1".to_owned(), "晴天".to_owned()));
+        let (request, prompt_sent) = asked.lock().expect("lock").pop().expect("asked");
+        assert_eq!(request, "那裡天氣如何");
+        assert!(
+            prompt_sent.starts_with("那裡天氣如何\n\n")
+                && prompt_sent.ends_with("User: 我明天要去台中\nmokuzu: 好的，路上小心"),
+            "{prompt_sent}"
+        );
+        assert_eq!(prompt("hi", &VecDeque::new()), "hi");
+        for i in 0..TRANSCRIPT_LINES {
+            remember(&mut transcript, "User", &json!(i.to_string()));
+        }
+        assert_eq!(transcript.len(), TRANSCRIPT_LINES);
+        assert_eq!(transcript[0], "User: 0", "older lines dropped");
     }
 
     #[test]

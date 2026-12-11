@@ -156,11 +156,11 @@ pub async fn serve(mut config: Config) -> Result<()> {
     client.start().await.context("Discord connection failed")
 }
 
-/// `ask_mokuzu` for a voice conversation: posts the request in `channel` and runs it as a turn
-/// there, returning what the turn said.
+/// `ask_mokuzu` for a voice conversation: posts the request in `channel` and runs its prompt as a
+/// turn there, returning what the turn said. Dropped early, the turn is stopped (`until_abandoned`).
 fn ask_in(inboxes: &Arc<Inboxes>, http: &Arc<Http>, channel: ChannelId) -> voice::Ask {
     let (inboxes, http) = (Arc::clone(inboxes), Arc::clone(http));
-    Arc::new(move |request: String| {
+    Arc::new(move |request: String, prompt: String| {
         let (inboxes, http) = (Arc::clone(&inboxes), Arc::clone(&http));
         Box::pin(async move {
             let posted = CreateMessage::new()
@@ -169,7 +169,7 @@ fn ask_in(inboxes: &Arc<Inboxes>, http: &Arc<Http>, channel: ChannelId) -> voice
             let message = channel.send_message(&http, posted).await?.id;
             let (reply, said) = oneshot::channel();
             let input = Input::Text {
-                content: request,
+                content: prompt,
                 attachments: Vec::new(),
                 origin: channel,
                 message,
@@ -319,7 +319,7 @@ fn unattended_io(http: Arc<Http>, target: &str) -> Option<DiscordIo> {
         status: None,
         statuses: Vec::new(),
         board: None,
-        reply: None,
+        said: None,
     })
 }
 
@@ -1040,7 +1040,7 @@ async fn run_channel(
             return;
         }
     };
-    agent.stop_with(stop);
+    agent.stop_with(Arc::clone(&stop));
     let mut io = DiscordIo {
         http,
         web: reqwest::Client::new(),
@@ -1050,7 +1050,7 @@ async fn run_channel(
         status: None,
         statuses: Vec::new(),
         board: None,
-        reply: None,
+        said: None,
     };
     // Input that ended a merged burst, handled next on its own.
     let mut next = None;
@@ -1062,7 +1062,7 @@ async fn run_channel(
                 None => break,
             },
         };
-        let (mut content, mut attachments, origin, message, reply) = match input {
+        let (mut content, mut attachments, origin, message, mut reply) = match input {
             Input::Text {
                 content,
                 attachments,
@@ -1077,8 +1077,12 @@ async fn run_channel(
         if reply.is_none() {
             next =
                 merge_waiting(&mut io.inbox, &mut content, &mut attachments, &mut messages).await;
+        } else if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            // The call ended or gave up on this request while it waited for its turn.
+            io.finish_all(&messages, false).await;
+            continue;
         }
-        io.reply = reply.map(|reply| (reply, String::new()));
+        io.said = reply.is_some().then(String::new);
         let prompt = content.trim();
         if prompt.is_empty() && attachments.is_empty() {
             io.finish_all(&messages, true).await;
@@ -1087,12 +1091,18 @@ async fn run_channel(
         io.status = None;
         io.statuses.clear();
         let typing = io.channel.start_typing(&io.http);
-        let result = match download(&io.web, &attachments, voice.as_ref()).await {
-            Ok((text, images)) => {
-                let prompt = format!("{prompt}{text}");
-                agent.run_turn(prompt.trim(), images, &mut io).await
+        let turn = async {
+            match download(&io.web, &attachments, voice.as_ref()).await {
+                Ok((text, images)) => {
+                    let prompt = format!("{prompt}{text}");
+                    agent.run_turn(prompt.trim(), images, &mut io).await
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
+        };
+        let result = match reply.as_mut() {
+            Some(reply) => until_abandoned(turn, reply, &stop).await,
+            None => turn.await,
         };
         drop(typing);
         if let Err(err) = &result {
@@ -1106,7 +1116,7 @@ async fn run_channel(
                 tracing::error!("failed to report error: {err:#}");
             }
         }
-        if let Some((reply, said)) = io.reply.take() {
+        if let (Some(reply), Some(said)) = (reply, io.said.take()) {
             let said = if said.trim().is_empty() {
                 "(mokuzu did the request and had nothing to add)".to_owned()
             } else {
@@ -1115,6 +1125,30 @@ async fn run_channel(
             let _ = reply.send(said);
         }
         io.finish_all(&messages, result.is_ok()).await;
+    }
+}
+
+/// Runs a voice call's `turn`, stopping it once the call stops waiting for `reply` (hung up, or
+/// `ASK_LIMIT` passed), so it doesn't go on working, or waiting for approval, unheard.
+async fn until_abandoned(
+    turn: impl Future<Output = Result<()>>,
+    reply: &mut oneshot::Sender<String>,
+    stop: &Stop,
+) -> Result<()> {
+    tokio::pin!(turn);
+    tokio::select! {
+        result = &mut turn => return result,
+        () = reply.closed() => {}
+    }
+    // `stop` only reaches a turn past its setup (e.g. compaction), so retry until it does.
+    loop {
+        if stop.stop() {
+            return turn.await;
+        }
+        tokio::select! {
+            result = &mut turn => return result,
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
     }
 }
 
@@ -1175,8 +1209,8 @@ struct DiscordIo {
     statuses: Vec<MessageId>,
     /// The live board message, edited in place until the board is let go.
     board: Option<MessageId>,
-    /// A voice call's request this turn answers, and everything the turn has said so far.
-    reply: Option<(oneshot::Sender<String>, String)>,
+    /// What the turn has said so far, when it answers a voice call's request.
+    said: Option<String>,
 }
 
 impl DiscordIo {
@@ -1231,7 +1265,7 @@ impl DiscordIo {
 
 impl Io for DiscordIo {
     async fn say(&mut self, text: &str) -> Result<()> {
-        if let Some((_, said)) = &mut self.reply {
+        if let Some(said) = &mut self.said {
             said.push_str(text);
             said.push('\n');
         }

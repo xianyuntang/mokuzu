@@ -216,10 +216,11 @@ How it behaves:
 With a `[voice]` section (set it on the **Voice** page of `mokuzu configure`), send `/voice` in a
 server while you are in one of its voice channels: mokuzu joins and talks with you through
 OpenAI's Realtime API or Grok Voice. The realtime model keeps the conversation going
-and hands anything past small talk to mokuzu's agent, which answers in the channel you sent
-`/voice` from, as text too, with approvals as buttons there; the call reads the answer out.
-`/hangup`, leaving the channel, or telling mokuzu it can go ends the call. You can talk over a
-reply to cut it short.
+and hands anything past small talk to mokuzu's agent, along with what was said lately in the
+call, which answers in the channel you sent `/voice` from, as text too, with approvals as buttons
+there; the call reads the answer out. `/hangup`, leaving the channel, or telling mokuzu it can go
+ends the call, and stops any request the agent is still working on for it, as does a request
+taking over 10 minutes. You can talk over a reply to cut it short.
 
 OpenAI takes an API key and bills audio per minute. Grok Voice runs on a SuperGrok or X Premium
 subscription instead: pick **Grok Voice (xAI sign-in)** and choose **Sign in…** (or press
