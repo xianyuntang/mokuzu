@@ -87,9 +87,9 @@ pub async fn transcribe(
         .context("transcription response had no text")
 }
 
-const RATE: usize = 24_000;
+pub(crate) const RATE: usize = 24_000;
 /// Samples in one 20 ms Discord frame at `RATE`.
-const FRAME: usize = RATE / 50;
+pub(crate) const FRAME: usize = RATE / 50;
 /// Audio sent to the Realtime API per message: 100 ms.
 const CHUNK: usize = FRAME * 5;
 /// Silent frames still sent after the caller stops talking, so turn detection hears them stop.
@@ -98,6 +98,7 @@ const QUIET_TAIL: usize = 150;
 /// Longest an `ask_mokuzu` waits for the agent, approvals included.
 const ASK_LIMIT: Duration = Duration::from_secs(600);
 
+/// The realtime model's instructions on a Discord call; `{language}` is filled in.
 const INSTRUCTIONS: &str = "You are mokuzu, the user's personal assistant, on a Discord voice \
 call with them. Speak {language}, briefly and naturally, as on a phone call. You have no tools, \
 and you know only the saved facts below about the user: for anything past small talk (questions, \
@@ -141,7 +142,7 @@ pub async fn call(
     let (frames, playback) = join(&voice, guild, channel, caller.id, &ended).await?;
     let talked = tokio::select! {
         () = stop.notified() => Ok(()),
-        talked = talk(&config, &caller.memory, frames, &playback, &ask, &ended) => talked,
+        talked = talk(&config, INSTRUCTIONS, &caller.memory, frames, &playback, &ask, &ended) => talked,
     };
     if let Err(err) = voice.remove(guild).await {
         tracing::warn!("failed to leave the voice channel: {err:#}");
@@ -200,8 +201,11 @@ async fn join(
 }
 
 /// Relays the caller's audio to the Realtime API and its replies to `playback` until `stop`.
-async fn talk(
+/// `persona` is the model's instructions, `{language}` filled in from `config`; `frames` are 20 ms
+/// of 24 kHz mono each (`None` for a silent one).
+pub(crate) async fn talk(
     config: &VoiceSection,
+    persona: &str,
     memory: &[String],
     mut frames: mpsc::UnboundedReceiver<Option<Vec<i16>>>,
     playback: &Mutex<Playback>,
@@ -217,7 +221,7 @@ async fn talk(
         .await
         .context("failed to connect to the realtime API")?;
     let (mut write, mut read) = socket.split();
-    write.send(text(&session(config, memory))).await?;
+    write.send(text(&session(config, persona, memory))).await?;
     tracing::info!("voice call connected");
 
     let (answers_tx, mut answers) = mpsc::unbounded_channel::<(String, String)>();
@@ -287,12 +291,12 @@ async fn talk(
 
 /// The session: the caller's language and saved facts, the `ask_mokuzu` and `hang_up` tools, PCM
 /// both ways, and turn detection that lets the caller interrupt.
-fn session(config: &VoiceSection, memory: &[String]) -> Value {
+fn session(config: &VoiceSection, persona: &str, memory: &[String]) -> Value {
     json!({
         "type": "session.update",
         "session": {
             "type": "realtime",
-            "instructions": instructions(&config.language, memory),
+            "instructions": instructions(persona, &config.language, memory),
             "output_modalities": ["audio"],
             "audio": {
                 "input": {
@@ -334,14 +338,14 @@ fn session(config: &VoiceSection, memory: &[String]) -> Value {
     })
 }
 
-/// `INSTRUCTIONS` in `language`, with the caller's saved facts.
-fn instructions(language: &str, memory: &[String]) -> String {
+/// `persona` in `language`, with the caller's saved facts.
+fn instructions(persona: &str, language: &str, memory: &[String]) -> String {
     let facts = if memory.is_empty() {
         "\n\nSaved facts: none yet.".to_owned()
     } else {
         format!("\n\nSaved facts:\n- {}", memory.join("\n- "))
     };
-    INSTRUCTIONS.replace("{language}", language) + &facts
+    persona.replace("{language}", language) + &facts
 }
 
 /// Acts on one server event; returns events to send back.
@@ -448,13 +452,13 @@ fn decode(audio: &str) -> Result<Vec<i16>> {
         .collect())
 }
 
-fn lock(playback: &Mutex<Playback>) -> std::sync::MutexGuard<'_, Playback> {
+pub(crate) fn lock(playback: &Mutex<Playback>) -> std::sync::MutexGuard<'_, Playback> {
     playback.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reply audio waiting to play, and how much of the current reply has played.
 #[derive(Default)]
-struct Playback {
+pub(crate) struct Playback {
     queue: VecDeque<f32>,
     /// The reply item playing, and samples of it handed to Discord.
     item: Option<String>,
@@ -478,7 +482,7 @@ impl Playback {
 
     /// Drops the unplayed rest of the reply; returns its item and the milliseconds heard, if any
     /// was still waiting.
-    fn interrupt(&mut self) -> Option<(String, usize)> {
+    pub(crate) fn interrupt(&mut self) -> Option<(String, usize)> {
         if self.queue.is_empty() {
             return None;
         }
@@ -486,6 +490,18 @@ impl Playback {
         let item = self.item.take()?;
         self.cut = Some(item.clone());
         Some((item, self.played * 1000 / RATE))
+    }
+
+    /// Moves up to `out.len()` waiting samples into `out` and zero-fills the rest; returns how
+    /// many were waiting.
+    pub(crate) fn pull(&mut self, out: &mut [f32]) -> usize {
+        let taken = out.len().min(self.queue.len());
+        for (slot, sample) in out.iter_mut().zip(self.queue.drain(..taken)) {
+            *slot = sample;
+        }
+        out[taken..].fill(0.0);
+        self.played += taken;
+        taken
     }
 }
 
@@ -650,6 +666,7 @@ mod tests {
     #[test]
     fn instructions_carry_language_and_saved_facts() {
         let text = instructions(
+            INSTRUCTIONS,
             "繁體中文",
             &["Name: Alex".to_owned(), "Lives in Taipei".to_owned()],
         );
@@ -658,7 +675,7 @@ mod tests {
             text.ends_with("Saved facts:\n- Name: Alex\n- Lives in Taipei"),
             "{text}"
         );
-        assert!(instructions("English", &[]).ends_with("Saved facts: none yet."));
+        assert!(instructions(INSTRUCTIONS, "English", &[]).ends_with("Saved facts: none yet."));
     }
 
     #[tokio::test]

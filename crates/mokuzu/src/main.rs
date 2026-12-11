@@ -20,6 +20,7 @@ mod search;
 mod service;
 mod settings;
 mod skill;
+mod stackchan;
 mod swarm;
 mod todo;
 mod voice;

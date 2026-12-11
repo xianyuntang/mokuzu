@@ -104,22 +104,33 @@ pub async fn serve(mut config: Config) -> Result<()> {
     }
     crate::sandbox::probe().await;
     let display = crate::browser::desktop(config.browser_screen).await;
+    // Up before the MCP servers start, since the robot's tools are one of them.
+    let stackchan = match (&config.stackchan, &config.voice) {
+        (Some(section), Some(voice)) => {
+            let tools = config.database_path.with_file_name("stackchan-tools.json");
+            let server =
+                crate::stackchan::listen(section.clone(), voice.clone(), db.clone(), tools);
+            Some((server.await?, ChannelId::new(section.channel)))
+        }
+        _ => None,
+    };
     let mcp = Arc::new(Mcp::connect(&config.mcp_servers(), display.as_deref()).await);
     let token = discord.token.as_str().to_owned();
     let voice = config
         .voice
         .clone()
         .map(|section| (voice::songbird(), section));
+    let inboxes = Arc::new(Inboxes {
+        mcp: Arc::clone(&mcp),
+        config: config.clone(),
+        db: db.clone(),
+        channels: Mutex::new(HashMap::new()),
+    });
     let handler = Handler {
         db: db.clone(),
         discord,
         bot: OnceLock::new(),
-        inboxes: Arc::new(Inboxes {
-            mcp: Arc::clone(&mcp),
-            config: config.clone(),
-            db: db.clone(),
-            channels: Mutex::new(HashMap::new()),
-        }),
+        inboxes: Arc::clone(&inboxes),
         voice: voice.clone(),
         calls: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -128,6 +139,9 @@ pub async fn serve(mut config: Config) -> Result<()> {
         builder = builder.register_songbird_with(songbird);
     }
     let mut client = builder.await.context("failed to build Discord client")?;
+    if let Some((stackchan, channel)) = stackchan {
+        stackchan.set_ask(ask_in(&inboxes, &client.http, channel));
+    }
     if let Some(port) = config.webhook_port {
         let events = webhook::listen(port, db.clone()).await?;
         tokio::spawn(run_hooks(
@@ -140,6 +154,31 @@ pub async fn serve(mut config: Config) -> Result<()> {
     }
     tokio::spawn(run_scheduler(config, db, mcp, Arc::clone(&client.http)));
     client.start().await.context("Discord connection failed")
+}
+
+/// `ask_mokuzu` for a voice conversation: posts the request in `channel` and runs it as a turn
+/// there, returning what the turn said.
+fn ask_in(inboxes: &Arc<Inboxes>, http: &Arc<Http>, channel: ChannelId) -> voice::Ask {
+    let (inboxes, http) = (Arc::clone(inboxes), Arc::clone(http));
+    Arc::new(move |request: String| {
+        let (inboxes, http) = (Arc::clone(&inboxes), Arc::clone(&http));
+        Box::pin(async move {
+            let posted = CreateMessage::new()
+                .content(format!("🎙️ {request}"))
+                .allowed_mentions(CreateAllowedMentions::new());
+            let message = channel.send_message(&http, posted).await?.id;
+            let (reply, said) = oneshot::channel();
+            let input = Input::Text {
+                content: request,
+                attachments: Vec::new(),
+                origin: channel,
+                message,
+                reply: Some(reply),
+            };
+            inboxes.deliver(&http, channel, input);
+            said.await.context("mokuzu dropped the request")
+        })
+    })
 }
 
 /// Jobs (`job:<id>`) with a run in progress; one that comes due again while running is skipped.
@@ -625,29 +664,9 @@ impl Handler {
         ))
     }
 
-    /// `ask_mokuzu` for a call: posts the request in `channel` and runs it as a turn there,
-    /// returning what the turn said.
+    /// `ask_mokuzu` for a call: see `ask_in`.
     fn ask(&self, http: &Arc<Http>, channel: ChannelId) -> voice::Ask {
-        let (inboxes, http) = (Arc::clone(&self.inboxes), Arc::clone(http));
-        Arc::new(move |request: String| {
-            let (inboxes, http) = (Arc::clone(&inboxes), Arc::clone(&http));
-            Box::pin(async move {
-                let posted = CreateMessage::new()
-                    .content(format!("🎙️ {request}"))
-                    .allowed_mentions(CreateAllowedMentions::new());
-                let message = channel.send_message(&http, posted).await?.id;
-                let (reply, said) = oneshot::channel();
-                let input = Input::Text {
-                    content: request,
-                    attachments: Vec::new(),
-                    origin: channel,
-                    message,
-                    reply: Some(reply),
-                };
-                inboxes.deliver(&http, channel, input);
-                said.await.context("mokuzu dropped the request")
-            })
-        })
+        ask_in(&self.inboxes, http, channel)
     }
 
     /// `/stop` typed as text: stops the turn running in `msg`'s conversation.

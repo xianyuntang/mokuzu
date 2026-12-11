@@ -176,3 +176,17 @@ threads = true
 # port is on this machine's network; put a tunnel in front of it for services on the internet.
 # [webhook]
 # port = 22051
+
+# Optional, needs [voice]. A Stack-chan desk robot (M5Stack StackChan firmware) to talk with by
+# voice, the way a /voice call works: its realtime model hands anything past small talk to
+# mokuzu's agent, which answers in `channel`, approvals included. The agent can also use the
+# robot's tools (head, lights, camera, reminders) as the `stackchan` MCP server. Build the
+# firmware with its OTA URL set to `public_url` + "/ota". The robot reaches mokuzu through
+# `public_url`, e.g. a Cloudflare tunnel to `port`; only robots in `devices` get in.
+# [stackchan]
+# port = 22052
+# public_url = "https://stackchan.example.com"
+# # Discord text channel ID the robot's requests run in.
+# channel = 123456789012345678
+# # The robot's MAC address, its Device-Id.
+# devices = ["80:45:6b:56:0f:cc"]

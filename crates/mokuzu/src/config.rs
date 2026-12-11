@@ -10,6 +10,8 @@ mod migrate;
 
 pub use migrate::BROWSER_SERVER;
 pub use migrate::VERSION;
+/// The robot's tools, served by mokuzu itself on `[stackchan]`'s port (see `stackchan.rs`).
+pub const STACKCHAN_SERVER: &str = "stackchan";
 #[cfg(test)]
 pub use migrate::migrate;
 
@@ -295,6 +297,7 @@ struct File {
     discord: Option<DiscordSection>,
     voice: Option<VoiceSection>,
     webhook: Option<WebhookSection>,
+    stackchan: Option<StackchanSection>,
     database: DatabaseSection,
     browser: BrowserSection,
 }
@@ -304,6 +307,39 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct WebhookSection {
     port: u16,
+}
+
+/// `[stackchan]`: an M5Stack Stack-chan robot talking to mokuzu by voice (see `stackchan.rs`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackchanSection {
+    /// Port the robot's HTTP and WebSocket server listens on, on all interfaces.
+    pub port: u16,
+    /// Where the robot reaches that port, e.g. a Cloudflare tunnel: `https://stackchan.example.com`.
+    pub public_url: String,
+    /// Discord text channel the robot's requests run in, approvals included.
+    pub channel: u64,
+    /// MAC addresses (the `Device-Id` header) of robots let in; everyone else is refused.
+    pub devices: Vec<String>,
+}
+
+impl StackchanSection {
+    fn validate(&self) -> Result<()> {
+        if self.port == 0 {
+            bail!("stackchan.port must be between 1 and 65535");
+        }
+        if !(self.public_url.starts_with("https://") || self.public_url.starts_with("http://"))
+            || self.public_url.ends_with('/')
+        {
+            bail!("stackchan.public_url must be an http(s) URL without a trailing /");
+        }
+        if self.devices.is_empty() {
+            bail!(
+                "stackchan.devices must list the robot's MAC address, e.g. \"80:45:6b:56:0f:cc\""
+            );
+        }
+        Ok(())
+    }
 }
 
 /// `[browser]`: the built-in browser, the virtual desktop browsers draw on, and its live view.
@@ -657,6 +693,8 @@ pub struct Config {
     pub viewer_port: u16,
     /// Port the webhook server listens on; `None` turns webhooks off.
     pub webhook_port: Option<u16>,
+    /// A Stack-chan robot talking to mokuzu by voice; `None` turns it off.
+    pub stackchan: Option<StackchanSection>,
     /// File this was loaded from; empty when parsed from text.
     pub path: PathBuf,
 }
@@ -757,6 +795,17 @@ impl Config {
         if let Some(voice) = &file.voice {
             voice.validate()?;
         }
+        if let Some(stackchan) = &file.stackchan {
+            stackchan.validate()?;
+            if file.voice.is_none() {
+                bail!("[stackchan] talks through [voice]; set that up too");
+            }
+            if file.mcp.servers.contains_key(STACKCHAN_SERVER) {
+                bail!(
+                    "mcp.servers.{STACKCHAN_SERVER}: [stackchan] uses that name; rename the server"
+                );
+            }
+        }
         for (name, server) in &file.mcp.servers {
             server.validate(name)?;
         }
@@ -837,6 +886,7 @@ impl Config {
             browser_screen,
             viewer_port: file.browser.viewer_port,
             webhook_port,
+            stackchan: file.stackchan,
             path: PathBuf::new(),
         })
     }
@@ -848,11 +898,28 @@ impl Config {
 const ARM64_CORE: &str = "invisible-core<56";
 
 impl Config {
-    /// The MCP servers to start: the configured ones, plus the built-in browser when enabled.
+    /// The MCP servers to start: the configured ones, plus the built-in browser when enabled and
+    /// the Stack-chan robot's tools when `[stackchan]` is set.
     pub fn mcp_servers(&self) -> BTreeMap<String, McpServer> {
         let mut servers = self.mcp.clone();
         if self.browser_enabled {
             servers.insert(BROWSER_SERVER.to_owned(), self.browser_server());
+        }
+        if let Some(stackchan) = &self.stackchan {
+            servers.insert(
+                STACKCHAN_SERVER.to_owned(),
+                McpServer {
+                    command: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    url: Some(format!("http://127.0.0.1:{}/mcp", stackchan.port)),
+                    token: None,
+                    // Head, lights, camera, reminders: nothing that needs asking first.
+                    approve: false,
+                    on_demand: false,
+                    when: String::new(),
+                },
+            );
         }
         servers
     }
@@ -1286,6 +1353,39 @@ mod tests {
         assert!(
             Config::parse(&format!("{xai}api_key = \"sk\"\n")).is_err(),
             "an xAI key would be ignored"
+        );
+    }
+
+    #[test]
+    fn stackchan_brings_its_tools_server_and_needs_voice_and_devices() {
+        let base = "[opencode-go]\napi_key = \"k\"\n";
+        let voice = "[voice]\nmodel = \"m\"\nvoice = \"v\"\nlanguage = \"English\"\nchannels = []\n\
+                     api_key = \"sk\"\nurl = \"wss://x/v1/realtime\"\n";
+        let robot = "[stackchan]\nport = 8000\npublic_url = \"https://stackchan.example.com\"\n\
+                     channel = 1\ndevices = [\"80:45:6b:56:0f:cc\"]\n";
+        let config = Config::parse(&format!("{base}{voice}{robot}")).expect("valid");
+        let server = config
+            .mcp_servers()
+            .remove(STACKCHAN_SERVER)
+            .expect("robot tools");
+        assert_eq!(server.url.as_deref(), Some("http://127.0.0.1:8000/mcp"));
+        assert!(!server.approve && !server.on_demand);
+        assert!(
+            Config::parse(&format!("{base}{robot}")).is_err(),
+            "talks through [voice]"
+        );
+        let open = robot.replace("[\"80:45:6b:56:0f:cc\"]", "[]");
+        assert!(
+            Config::parse(&format!("{base}{voice}{open}")).is_err(),
+            "no robot list, no robot"
+        );
+        let slash = robot.replace(".com\"", ".com/\"");
+        assert!(Config::parse(&format!("{base}{voice}{slash}")).is_err());
+        assert!(
+            !Config::parse(base)
+                .expect("valid")
+                .mcp_servers()
+                .contains_key(STACKCHAN_SERVER)
         );
     }
 

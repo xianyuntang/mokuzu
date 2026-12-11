@@ -12,6 +12,8 @@ repository = "https://github.com/xianyuntang/mokuzu"
 
 [dependencies]
 anyhow = "1.0.104"
+# Stack-chan's HTTP and WebSocket server (stackchan.rs).
+axum = { version = "0.8.8", default-features = false, features = ["http1", "tokio", "ws", "multipart", "json", "query"] }
 base64 = "0.22"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
@@ -21,11 +23,13 @@ hayro = "0.8.0"
 html2text = "0.17.1"
 iana-time-zone = "0.1.65"
 include_dir = "0.7.4"
+# Stack-chan's audio; already built for songbird.
+opus2 = "0.4.0"
 pdf-extract = "0.12.1"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "multipart", "rustls"] }
 rig-core = "0.42.0"
-rmcp = { version = "3.4.1", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.4.1", default-features = false, features = ["client", "server", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 rusqlite_migration = { version = "2.6.0", features = ["from-directory"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
