@@ -177,8 +177,12 @@ const EFFORT: usize = 42;
 const THREADS: usize = 43;
 const MCP_ON_DEMAND: usize = 44;
 const MCP_WHEN: usize = 45;
+const STACKCHAN_PORT: usize = 46;
+const STACKCHAN_URL: usize = 47;
+const STACKCHAN_CHANNEL: usize = 48;
+const STACKCHAN_DEVICES: usize = 49;
 /// First of the rows for already configured MCP servers.
-const MCP_FIRST: usize = 46;
+const MCP_FIRST: usize = 50;
 
 /// Focus value for the Save button under the fields.
 const BUTTON: usize = usize::MAX;
@@ -635,6 +639,31 @@ impl Form {
             ALWAYS_OPEN.to_owned(),
         ));
         fields.push(field(STEP_MCP, "Server is for", Kind::Text, String::new()));
+        let stackchan = current.and_then(|c| c.stackchan.as_ref());
+        fields.push(field(
+            STEP_VOICE,
+            "Stack-chan port",
+            Kind::Text,
+            stackchan.map(|s| s.port.to_string()).unwrap_or_default(),
+        ));
+        fields.push(field(
+            STEP_VOICE,
+            "Stack-chan URL",
+            Kind::Text,
+            stackchan.map(|s| s.public_url.clone()).unwrap_or_default(),
+        ));
+        fields.push(field(
+            STEP_VOICE,
+            "Stack-chan channel",
+            Kind::Text,
+            stackchan.map(|s| s.channel.to_string()).unwrap_or_default(),
+        ));
+        fields.push(field(
+            STEP_VOICE,
+            "Stack-chan robots",
+            Kind::Text,
+            stackchan.map(|s| s.devices.join(", ")).unwrap_or_default(),
+        ));
         let mcp_names: Vec<String> = current
             .map(|c| c.mcp.keys().cloned().collect())
             .unwrap_or_default();
@@ -678,8 +707,10 @@ impl Form {
             && match i {
                 CUSTOM_MODEL => self.fields[MODEL].value == CUSTOM,
                 VOICE_KEY => self.voice_provider() == Some(VoiceProvider::Openai),
-                VOICE_MODEL | VOICE_NAME | VOICE_URL | VOICE_CHANNELS | VOICE_LANGUAGE => {
-                    self.voice_provider().is_some()
+                VOICE_MODEL | VOICE_NAME | VOICE_URL | VOICE_CHANNELS | VOICE_LANGUAGE
+                | STACKCHAN_PORT => self.voice_provider().is_some(),
+                STACKCHAN_URL | STACKCHAN_CHANNEL | STACKCHAN_DEVICES => {
+                    self.voice_provider().is_some() && !self.value(STACKCHAN_PORT).is_empty()
                 }
                 SEARCH_URL | SEARCH_USER | SEARCH_PASSWORD => self.fields[SEARCH].value == SEARXNG,
                 SEARCH_RESULTS => self.fields[SEARCH].value != DISABLED,
@@ -1025,6 +1056,7 @@ impl Form {
             }
             STEP_VOICE => {
                 self.voice()?;
+                self.stackchan()?;
             }
             STEP_SEARCH => {
                 self.search()?;
@@ -1158,6 +1190,31 @@ impl Form {
         }))
     }
 
+    /// The `[stackchan]` section, when calls are on and a port is set.
+    fn stackchan(&self) -> std::result::Result<Option<config::StackchanSection>, String> {
+        let (Some(_), Some(port)) = (self.voice_provider(), self.number(STACKCHAN_PORT, 1)?) else {
+            return Ok(None);
+        };
+        let channel = match parse_ids(&self.required(STACKCHAN_CHANNEL)?, "channel")?[..] {
+            [id] => id,
+            _ => return Err("Stack-chan channel takes one channel ID".to_owned()),
+        };
+        let section = config::StackchanSection {
+            port,
+            public_url: self.required(STACKCHAN_URL)?,
+            channel,
+            devices: self
+                .value(STACKCHAN_DEVICES)
+                .split(',')
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        };
+        section.validate().map_err(|e| e.to_string())?;
+        Ok(Some(section))
+    }
+
     fn discord(&self) -> std::result::Result<DiscordAnswers, String> {
         Ok(DiscordAnswers {
             token: self.required(TOKEN)?,
@@ -1283,6 +1340,7 @@ impl Form {
             discord: self.discord()?,
             voice: self.voice()?,
             search: self.search()?,
+            stackchan: self.stackchan()?,
             log_level: self.required(LOG)?,
             auto_approval: if self.fields[APPROVAL].value == AUTO {
                 Some(match self.value(REVIEWER) {
@@ -1570,18 +1628,18 @@ impl Form {
         }
         match i {
             USERS => parse_user_ids(&value).err(),
-            VOICE_CHANNELS => parse_ids(&value, "channel").err(),
+            VOICE_CHANNELS | STACKCHAN_CHANNEL => parse_ids(&value, "channel").err(),
             TIMEZONE => self.timezone().err(),
             SEARCH_RESULTS => self.search_results().err(),
             MAX_TOKENS => self.number::<u32>(i, 1).err(),
             COMPACT_AT => self.number(i, config::MIN_COMPACT_AT_TOKENS).err(),
             BROWSER_WIDTH => self.number(i, config::MIN_SCREEN.0).err(),
             BROWSER_HEIGHT => self.number(i, config::MIN_SCREEN.1).err(),
-            VIEWER_PORT | WEBHOOK_PORT => self.number::<u16>(i, 1).err(),
+            VIEWER_PORT | WEBHOOK_PORT | STACKCHAN_PORT => self.number::<u16>(i, 1).err(),
             VOICE_URL => {
                 (!value.starts_with("wss://")).then(|| "must start with wss://".to_owned())
             }
-            SEARCH_URL | MCP_URL => (!value.starts_with("http://")
+            SEARCH_URL | MCP_URL | STACKCHAN_URL => (!value.starts_with("http://")
                 && !value.starts_with("https://"))
             .then(|| "must start with http:// or https://".to_owned()),
             _ => None,
@@ -1602,6 +1660,7 @@ const CHECKED: &[usize] = &[
     BROWSER_HEIGHT,
     VIEWER_PORT,
     WEBHOOK_PORT,
+    STACKCHAN_PORT,
 ];
 
 /// Background of the focused row.
@@ -1644,6 +1703,19 @@ fn help(i: usize) -> (&'static str, &'static str) {
         VOICE_CHANNELS => {
             "Comma-separated voice channel IDs mokuzu joins as soon as you do, without /voice; \
              blank for none. Right-click the channel › Copy Channel ID."
+        }
+        STACKCHAN_PORT => {
+            "Port an M5Stack Stack-chan robot talks to mokuzu on, by voice; blank turns it off. \
+             Takes effect when mokuzu next starts."
+        }
+        STACKCHAN_URL => {
+            "Where the robot reaches that port, e.g. a Cloudflare tunnel: \
+             https://stackchan.example.com, without a trailing /."
+        }
+        STACKCHAN_CHANNEL => "The Discord text channel the robot's requests run in.",
+        STACKCHAN_DEVICES => {
+            "Comma-separated MAC addresses of robots let in, e.g. 80:45:6b:56:0f:cc; others \
+             are refused."
         }
         SEARCH => "Gives the model a web_search tool through SearXNG or the Brave Search API.",
         SEARCH_URL => "Your SearXNG instance, starting with http:// or https://.",
@@ -1836,6 +1908,7 @@ struct Answers {
     api_key: String,
     discord: DiscordAnswers,
     voice: Option<VoiceAnswers>,
+    stackchan: Option<config::StackchanSection>,
     search: Option<SearchAnswers>,
     log_level: String,
     /// `Some` for auto approval, holding the reviewer model.
@@ -2012,6 +2085,16 @@ fn render_toml(answers: &Answers) -> String {
             join_ids(&voice.channels)
         ));
     }
+    if let Some(robot) = &answers.stackchan {
+        let devices: Vec<String> = robot.devices.iter().map(|d| quote(d)).collect();
+        text.push_str(&format!(
+            "\n[stackchan]\nport = {}\npublic_url = {}\nchannel = {}\ndevices = [{}]\n",
+            robot.port,
+            quote(&robot.public_url),
+            robot.channel,
+            devices.join(", ")
+        ));
+    }
     if let Some(port) = answers.webhook_port {
         text.push_str(&format!("\n[webhook]\nport = {port}\n"));
     }
@@ -2119,6 +2202,12 @@ mod tests {
                 language: "繁體中文".to_owned(),
                 channels: vec![300, 301],
             }),
+            stackchan: Some(config::StackchanSection {
+                port: 22052,
+                public_url: "https://robot.example.com".to_owned(),
+                channel: 400,
+                devices: vec!["80:45:6b:56:0f:cc".to_owned(), "aa:bb".to_owned()],
+            }),
             search: Some(SearchAnswers::Searxng {
                 url: "https://search.example.com".to_owned(),
                 auth: Some(("me".to_owned(), "p\"w".to_owned())),
@@ -2183,6 +2272,24 @@ mod tests {
         assert_eq!(reopened.value(VOICE), VOICE_OPENAI);
         assert_eq!(reopened.value(VOICE_KEY), "sk-voice");
         assert_eq!(reopened.value(VOICE_CHANNELS), "300, 301");
+        let robot = config.stackchan.as_ref().expect("stackchan");
+        assert_eq!((robot.port, robot.channel), (22052, 400));
+        assert_eq!(
+            reopened.value(STACKCHAN_DEVICES),
+            "80:45:6b:56:0f:cc, aa:bb"
+        );
+        assert_eq!(
+            reopened
+                .stackchan()
+                .expect("valid")
+                .expect("robot on")
+                .public_url,
+            "https://robot.example.com",
+            "saving again keeps [stackchan]"
+        );
+        reopened.fields[STACKCHAN_URL].value = "https://robot.example.com/".to_owned();
+        assert!(reopened.check_step(STEP_VOICE).is_err(), "trailing /");
+        reopened.fields[STACKCHAN_URL].value = "https://robot.example.com".to_owned();
         reopened.step = STEP_VOICE;
         assert!(reopened.visible().contains(&VOICE_MODEL));
         reopened.fields[VOICE_URL].value = "https://not-a-socket".to_owned();
@@ -2250,6 +2357,7 @@ mod tests {
                 threads: true,
             },
             voice: None,
+            stackchan: None,
             search: Some(answers),
             log_level: "warn".to_owned(),
             auto_approval: None,

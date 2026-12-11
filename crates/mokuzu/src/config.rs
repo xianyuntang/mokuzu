@@ -324,7 +324,7 @@ pub struct StackchanSection {
 }
 
 impl StackchanSection {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.port == 0 {
             bail!("stackchan.port must be between 1 and 65535");
         }
