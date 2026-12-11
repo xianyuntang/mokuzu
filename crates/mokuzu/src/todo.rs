@@ -7,11 +7,12 @@ use serde_json::{Value, json};
 /// System prompt section.
 pub const GUIDANCE: &str = "\
 # Todo list
-For a task of 3 or more steps, call todo first with every step, then do them in order and call \
-todo again to mark each one done as soon as it is (add or drop steps as you learn more). The list \
-keeps you on track and shows the user your progress. Skip it for quick questions and one-step \
-tasks. Do not end your turn while steps are open: finish them, or drop the ones no longer needed \
-and say why.";
+For a task of 3 or more steps, call todo before starting. List each distinct user request \
+separately. For work you break down yourself, list steps you can complete and verify \
+independently. Do not merge or split work to hit a target count. Work through the list in \
+order and mark each step done as soon as you finish it. Add or drop steps as you learn more. \
+Skip the list for quick questions and one-step tasks. Do not end your turn with open steps: \
+finish them, or drop the ones no longer needed and say why.";
 
 /// Steps per list; more means the task should be split differently.
 const MAX_STEPS: usize = 30;
