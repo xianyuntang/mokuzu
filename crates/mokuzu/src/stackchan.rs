@@ -59,6 +59,8 @@ const START_DELAY: Duration = Duration::from_millis(100);
 const QUIET_TICKS_TO_STOP: u32 = 8;
 /// Longest a tool on the robot may take: a photo is taken, uploaded and described first.
 const ROBOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the robot hears from mokuzu while a request runs; well under its 120 s timeout.
+const KEEP_AWAKE: Duration = Duration::from_secs(30);
 /// Fast models that read images, per voice provider.
 const XAI_VISION: (&str, &str) = (
     "https://api.x.ai/v1/chat/completions",
@@ -82,16 +84,17 @@ pub struct Stackchan(Arc<Shared>);
 impl Stackchan {
     /// Where requests from the robot run; until set, the robot is turned away.
     pub fn set_ask(&self, ask: Ask) {
-        let _ = self.0.ask.set(one_at_a_time(ask));
+        let _ = self
+            .0
+            .ask
+            .set(one_at_a_time(ask, Arc::clone(&self.0.running)));
     }
 }
 
 /// Runs the robot's requests one at a time: one asked while another runs is refused, so the
 /// robot does not pile up work that never finishes. A running request is not stopped when the
-/// conversation drops (the always-listening robot reconnects often); its answer still lands in
-/// the channel.
-fn one_at_a_time(ask: Ask) -> Ask {
-    let running: Arc<Mutex<Option<String>>> = Arc::default();
+/// conversation drops; its answer still lands in the channel. `running` holds the request.
+fn one_at_a_time(ask: Ask, running: Arc<Mutex<Option<String>>>) -> Ask {
     Arc::new(move |request: String, prompt: String| {
         let mut current = lock(&running);
         if let Some(earlier) = current.as_ref() {
@@ -120,6 +123,8 @@ struct Shared {
     db: Db,
     web: reqwest::Client,
     ask: OnceLock<Ask>,
+    /// The robot's request mokuzu is working on, if any.
+    running: Arc<Mutex<Option<String>>>,
     /// Chat completions endpoint and model that describe the robot's photos.
     vision: (String, String),
     /// Bearer the robot sends with photos; given to it in `initialize`.
@@ -241,6 +246,7 @@ fn shared(
             .build()
             .context("failed to build the Stack-chan web client")?,
         ask: OnceLock::new(),
+        running: Arc::default(),
         vision: (vision_url.to_owned(), vision_model.to_owned()),
         vision_token: crate::webhook::secret()?,
         tools: Mutex::new(tools),
@@ -380,6 +386,7 @@ async fn converse(shared: &Arc<Shared>, socket: WebSocket) -> Result<()> {
     let ended = Arc::new(Notify::new());
     let tasks = [
         tokio::spawn(learn_tools(Arc::clone(shared), robot.clone())),
+        tokio::spawn(keep_awake(Arc::clone(&shared.running), robot.clone())),
         tokio::spawn(speak(Arc::clone(&playback), robot.clone())),
         tokio::spawn(listen_to(
             stream,
@@ -536,6 +543,24 @@ async fn speak(playback: Arc<Mutex<Playback>>, robot: Robot) {
         };
         if let Err(err) = sent {
             return tracing::debug!("Stack-chan playback ended: {err:#}");
+        }
+    }
+}
+
+/// The robot ends a conversation once nothing came from mokuzu for 120 s (xiaozhi's
+/// `Protocol::IsTimeout`), and a request can take longer: while one runs, a thinking face every
+/// `KEEP_AWAKE` keeps the conversation open so the answer is still said aloud.
+async fn keep_awake(running: Arc<Mutex<Option<String>>>, robot: Robot) {
+    let mut ticks = tokio::time::interval(KEEP_AWAKE);
+    loop {
+        ticks.tick().await;
+        let busy = lock(&running).is_some();
+        if busy
+            && robot
+                .send(&json!({"type": "llm", "emotion": "thinking"}))
+                .is_err()
+        {
+            return;
         }
     }
 }
@@ -1203,33 +1228,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_request_at_a_time_and_it_outlives_the_conversation() {
+    async fn one_request_at_a_time_kept_awake_and_it_outlives_the_conversation() {
         let done = Arc::new(Notify::new());
-        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (wait, mark) = (Arc::clone(&done), Arc::clone(&finished));
-        let ask = one_at_a_time(Arc::new(move |request, _| {
-            let (wait, mark) = (Arc::clone(&wait), Arc::clone(&mark));
-            Box::pin(async move {
-                if request == "slow" {
-                    wait.notified().await;
-                    mark.store(true, Ordering::SeqCst);
-                }
-                Ok(format!("did {request}"))
-            })
-        }));
+        let running: Arc<Mutex<Option<String>>> = Arc::default();
+        let wait = Arc::clone(&done);
+        let ask = one_at_a_time(
+            Arc::new(move |request, _| {
+                let wait = Arc::clone(&wait);
+                Box::pin(async move {
+                    if request == "slow" {
+                        wait.notified().await;
+                    }
+                    Ok(format!("did {request}"))
+                })
+            }),
+            Arc::clone(&running),
+        );
         let slow = ask("slow".to_owned(), String::new());
         let busy = ask("next".to_owned(), String::new()).await.expect("answer");
         assert!(busy.starts_with("busy:") && busy.contains("slow"), "{busy}");
+
+        let (out, mut outbox) = mpsc::unbounded_channel();
+        let robot = Robot {
+            session: "s".to_owned(),
+            out,
+            pending: Arc::default(),
+            next_id: Arc::default(),
+        };
+        let awake = tokio::spawn(keep_awake(Arc::clone(&running), robot));
+        let Some(Message::Text(text)) = outbox.recv().await else {
+            panic!("a message while the request runs");
+        };
+        let sent: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            (sent["type"].as_str(), sent["session_id"].as_str()),
+            (Some("llm"), Some("s"))
+        );
+        awake.abort();
+
         drop(slow); // the conversation ended
         done.notify_one();
-        until("the request to finish", || finished.load(Ordering::SeqCst)).await;
-        // `running` is cleared just after the answer, on the request's own task.
-        for _ in 0..50 {
-            if ask("next".to_owned(), String::new()).await.expect("answer") == "did next" {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("a new request is taken once the last one finished");
+        until("the request to finish", || lock(&running).is_none()).await;
+        let answer = ask("next".to_owned(), String::new()).await.expect("answer");
+        assert_eq!(
+            answer, "did next",
+            "a new request is taken once the last one finished"
+        );
     }
 }
