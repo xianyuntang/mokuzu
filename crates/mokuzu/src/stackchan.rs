@@ -82,8 +82,36 @@ pub struct Stackchan(Arc<Shared>);
 impl Stackchan {
     /// Where requests from the robot run; until set, the robot is turned away.
     pub fn set_ask(&self, ask: Ask) {
-        let _ = self.0.ask.set(ask);
+        let _ = self.0.ask.set(one_at_a_time(ask));
     }
+}
+
+/// Runs the robot's requests one at a time: one asked while another runs is refused, so the
+/// robot does not pile up work that never finishes. A running request is not stopped when the
+/// conversation drops (the always-listening robot reconnects often); its answer still lands in
+/// the channel.
+fn one_at_a_time(ask: Ask) -> Ask {
+    let running: Arc<Mutex<Option<String>>> = Arc::default();
+    Arc::new(move |request: String, prompt: String| {
+        let mut current = lock(&running);
+        if let Some(earlier) = current.as_ref() {
+            let busy = format!(
+                "busy: still working on \"{earlier}\"; nothing new was started. Tell the user \
+                 it has to finish first, then they can ask again."
+            );
+            return Box::pin(async move { Ok(busy) });
+        }
+        *current = Some(request.clone());
+        let asked = ask(request, prompt);
+        let running = Arc::clone(&running);
+        // A dropped JoinHandle detaches, so the request runs on when the conversation ends.
+        let task = tokio::spawn(async move {
+            let answer = asked.await;
+            *lock(&running) = None;
+            answer
+        });
+        Box::pin(async move { task.await.context("the robot's request crashed")? })
+    })
 }
 
 struct Shared {
@@ -1172,5 +1200,36 @@ mod tests {
             exposed("self.robot.set_head_angles"),
             "self_robot_set_head_angles"
         );
+    }
+
+    #[tokio::test]
+    async fn one_request_at_a_time_and_it_outlives_the_conversation() {
+        let done = Arc::new(Notify::new());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (wait, mark) = (Arc::clone(&done), Arc::clone(&finished));
+        let ask = one_at_a_time(Arc::new(move |request, _| {
+            let (wait, mark) = (Arc::clone(&wait), Arc::clone(&mark));
+            Box::pin(async move {
+                if request == "slow" {
+                    wait.notified().await;
+                    mark.store(true, Ordering::SeqCst);
+                }
+                Ok(format!("did {request}"))
+            })
+        }));
+        let slow = ask("slow".to_owned(), String::new());
+        let busy = ask("next".to_owned(), String::new()).await.expect("answer");
+        assert!(busy.starts_with("busy:") && busy.contains("slow"), "{busy}");
+        drop(slow); // the conversation ended
+        done.notify_one();
+        until("the request to finish", || finished.load(Ordering::SeqCst)).await;
+        // `running` is cleared just after the answer, on the request's own task.
+        for _ in 0..50 {
+            if ask("next".to_owned(), String::new()).await.expect("answer") == "did next" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("a new request is taken once the last one finished");
     }
 }
