@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use axum::Router;
@@ -59,8 +59,10 @@ const START_DELAY: Duration = Duration::from_millis(100);
 const QUIET_TICKS_TO_STOP: u32 = 8;
 /// Longest a tool on the robot may take: a photo is taken, uploaded and described first.
 const ROBOT_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often the robot hears from mokuzu while a request runs; well under its 120 s timeout.
+/// How often the robot hears from mokuzu: well under its 120 s timeout and Cloudflare's 100 s.
 const KEEP_AWAKE: Duration = Duration::from_secs(30);
+/// How long the robot may say nothing, with no request running, before the conversation ends.
+const QUIET_LIMIT: Duration = Duration::from_secs(60);
 /// Fast models that read images, per voice provider.
 const XAI_VISION: (&str, &str) = (
     "https://api.x.ai/v1/chat/completions",
@@ -330,7 +332,9 @@ async fn socket(
     })
 }
 
-/// One connection: the hello, then the conversation until either side ends it.
+/// One connection: the hello, then nothing until the robot listens (its firmware connects ahead
+/// of time, so a wake word is answered at once), then the conversation until either side ends
+/// it, which closes the connection.
 async fn converse(shared: &Arc<Shared>, socket: WebSocket) -> Result<()> {
     let (mut sink, mut stream) = socket.split();
     loop {
@@ -346,11 +350,6 @@ async fn converse(shared: &Arc<Shared>, socket: WebSocket) -> Result<()> {
             None => return Ok(()),
         }
     }
-    let ask = shared
-        .ask
-        .get()
-        .cloned()
-        .context("Discord is not connected yet")?;
     let (out, mut outbox) = mpsc::unbounded_channel::<Message>();
     let writer = tokio::spawn(async move {
         while let Some(message) = outbox.recv().await {
@@ -374,38 +373,48 @@ async fn converse(shared: &Arc<Shared>, socket: WebSocket) -> Result<()> {
     *lock(&shared.robot) = Some(robot.clone());
     tracing::info!("Stack-chan connected");
 
-    let memory = match shared.db.memories().await {
-        Ok(entries) => entries.into_iter().map(|entry| entry.content).collect(),
-        Err(err) => {
-            tracing::warn!("Stack-chan talks without memory: {err:#}");
-            Vec::new()
-        }
-    };
     let (frames_tx, frames) = mpsc::unbounded_channel();
     let playback = Arc::new(Mutex::new(Playback::default()));
-    let ended = Arc::new(Notify::new());
-    let tasks = [
+    let (started, ended) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut tasks = vec![
         tokio::spawn(learn_tools(Arc::clone(shared), robot.clone())),
         tokio::spawn(keep_awake(Arc::clone(&shared.running), robot.clone())),
-        tokio::spawn(speak(Arc::clone(&playback), robot.clone())),
         tokio::spawn(listen_to(
             stream,
             frames_tx,
             Arc::clone(&playback),
             robot.clone(),
+            Arc::clone(&started),
             Arc::clone(&ended),
         )),
     ];
-    let talked = voice::talk(
-        &shared.voice,
-        PERSONA,
-        &memory,
-        frames,
-        &playback,
-        &ask,
-        &ended,
-    )
-    .await;
+    let talked = tokio::select! {
+        () = ended.notified() => Ok(()),
+        () = started.notified() => async {
+            let ask = shared.ask.get().context("Discord is not connected yet")?;
+            tracing::info!("Stack-chan listens");
+            let memory = match shared.db.memories().await {
+                Ok(entries) => entries.into_iter().map(|entry| entry.content).collect(),
+                Err(err) => {
+                    tracing::warn!("Stack-chan talks without memory: {err:#}");
+                    Vec::new()
+                }
+            };
+            let spoke = Arc::new(Mutex::new(Instant::now()));
+            tasks.push(tokio::spawn(speak(
+                Arc::clone(&playback),
+                robot.clone(),
+                Arc::clone(&spoke),
+            )));
+            tasks.push(tokio::spawn(end_when_quiet(
+                spoke,
+                Arc::clone(&shared.running),
+                Arc::clone(&ended),
+                QUIET_LIMIT,
+            )));
+            voice::talk(&shared.voice, PERSONA, &memory, frames, &playback, ask, &ended).await
+        }.await,
+    };
 
     for task in tasks {
         task.abort();
@@ -423,12 +432,14 @@ async fn converse(shared: &Arc<Shared>, socket: WebSocket) -> Result<()> {
 }
 
 /// The robot's side of the socket: its microphone to `frames`, MCP answers to their requests, and
-/// `abort` (it was interrupted) to `playback`. Fires `ended` when the socket closes.
+/// `abort` (it was interrupted) to `playback`. Fires `started` when it first listens and `ended`
+/// when the socket closes.
 async fn listen_to(
     mut stream: futures::stream::SplitStream<WebSocket>,
     frames: mpsc::UnboundedSender<Option<Vec<i16>>>,
     playback: Arc<Mutex<Playback>>,
     robot: Robot,
+    started: Arc<Notify>,
     ended: Arc<Notify>,
 ) {
     let mut decoder = match opus2::Decoder::new(MIC_RATE as u32, opus2::Channels::Mono) {
@@ -439,10 +450,17 @@ async fn listen_to(
         }
     };
     let mut pcm = [0i16; MIC_FRAME];
+    let mut listening = false;
+    let listens = |listening: &mut bool| {
+        if !std::mem::replace(listening, true) {
+            started.notify_one();
+        }
+    };
     while let Some(Ok(message)) = stream.next().await {
         match message {
             Message::Binary(opus) => match decoder.decode(&opus, &mut pcm, false) {
                 Ok(samples) => {
+                    listens(&mut listening);
                     for frame in upsample(&pcm[..samples]).chunks(FRAME) {
                         let _ = frames.send(Some(frame.to_vec()));
                     }
@@ -464,6 +482,8 @@ async fn listen_to(
                     Some("abort") => {
                         voice::lock(&playback).interrupt();
                     }
+                    // Sent as the robot starts listening, a moment before its first frame.
+                    Some("listen") if message["state"] != "stop" => listens(&mut listening),
                     _ => {}
                 }
             }
@@ -490,8 +510,8 @@ fn upsample(pcm: &[i16]) -> Vec<i16> {
 }
 
 /// Plays `playback` on the robot, 60 ms Opus frames in real time, each reply between `tts start`
-/// and `tts stop`.
-async fn speak(playback: Arc<Mutex<Playback>>, robot: Robot) {
+/// and `tts stop`; `spoke` is when it last had something to play.
+async fn speak(playback: Arc<Mutex<Playback>>, robot: Robot, spoke: Arc<Mutex<Instant>>) {
     let mut encoder =
         match opus2::Encoder::new(RATE as u32, opus2::Channels::Mono, opus2::Application::Voip) {
             Ok(encoder) => encoder,
@@ -525,6 +545,7 @@ async fn speak(playback: Arc<Mutex<Playback>>, robot: Robot) {
             continue;
         }
         quiet = 0;
+        *lock(&spoke) = Instant::now();
         let sent = if speaking {
             send(&pcm)
         } else {
@@ -547,19 +568,40 @@ async fn speak(playback: Arc<Mutex<Playback>>, robot: Robot) {
     }
 }
 
-/// The robot ends a conversation once nothing came from mokuzu for 120 s (xiaozhi's
-/// `Protocol::IsTimeout`), and a request can take longer: while one runs, a thinking face every
-/// `KEEP_AWAKE` keeps the conversation open so the answer is still said aloud.
+/// Ends the conversation once the robot said nothing for `limit` with no request running, so it
+/// does not go on listening to the room: the robot returns to its wake word.
+async fn end_when_quiet(
+    spoke: Arc<Mutex<Instant>>,
+    running: Arc<Mutex<Option<String>>>,
+    ended: Arc<Notify>,
+    limit: Duration,
+) {
+    let mut ticks = tokio::time::interval(limit / 10);
+    loop {
+        ticks.tick().await;
+        if lock(&running).is_some() {
+            // The answer is said in this conversation, however long the request takes.
+            *lock(&spoke) = Instant::now();
+        } else if lock(&spoke).elapsed() >= limit {
+            tracing::info!("Stack-chan was quiet; ending the conversation");
+            return ended.notify_one();
+        }
+    }
+}
+
+/// Something for the robot to receive every `KEEP_AWAKE`: its firmware takes a connection that
+/// was silent for 120 s as dead (xiaozhi's `Protocol::IsTimeout`), and Cloudflare closes one
+/// after 100 s. While a request runs it is a thinking face.
 async fn keep_awake(running: Arc<Mutex<Option<String>>>, robot: Robot) {
     let mut ticks = tokio::time::interval(KEEP_AWAKE);
     loop {
         ticks.tick().await;
-        let busy = lock(&running).is_some();
-        if busy
-            && robot
-                .send(&json!({"type": "llm", "emotion": "thinking"}))
-                .is_err()
-        {
+        let message = if lock(&running).is_some() {
+            json!({"type": "llm", "emotion": "thinking"})
+        } else {
+            json!({"type": "llm"})
+        };
+        if robot.send(&message).is_err() {
             return;
         }
     }
@@ -1044,6 +1086,19 @@ mod tests {
             hello["audio_params"]["sample_rate"], RATE,
             "replies come at the model's rate"
         );
+        // The firmware connects ahead of the wake word: only listening starts the model.
+        until("the robot's tools", || {
+            lock(&seen)
+                .json
+                .iter()
+                .any(|m| m["payload"]["method"] == "tools/list")
+        })
+        .await;
+        assert!(lock(&events).is_empty(), "no session while it only waits");
+        let listen = json!({"type": "listen", "state": "start", "mode": "realtime"});
+        out.send(WsMessage::Text(listen.to_string().into()))
+            .expect("listen");
+        until("the session", || !lock(&events).is_empty()).await;
         let session = lock(&events)[0].clone();
         assert_eq!(session["type"], "session.update");
         let instructions = session["session"]["instructions"]
@@ -1264,11 +1319,26 @@ mod tests {
             (sent["type"].as_str(), sent["session_id"].as_str()),
             (Some("llm"), Some("s"))
         );
+        assert_eq!(sent["emotion"], "thinking");
+
+        // Quiet does not end the conversation while the request runs, only after it.
+        let ended = Arc::new(Notify::new());
+        let quiet = tokio::spawn(end_when_quiet(
+            Arc::new(Mutex::new(Instant::now())),
+            Arc::clone(&running),
+            Arc::clone(&ended),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!quiet.is_finished(), "the answer is still to be said");
         awake.abort();
 
         drop(slow); // the conversation ended
         done.notify_one();
         until("the request to finish", || lock(&running).is_none()).await;
+        tokio::time::timeout(Duration::from_secs(10), ended.notified())
+            .await
+            .expect("quiet ends the conversation once nothing runs");
         let answer = ask("next".to_owned(), String::new()).await.expect("answer");
         assert_eq!(
             answer, "did next",
