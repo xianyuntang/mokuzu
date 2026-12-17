@@ -1096,7 +1096,10 @@ impl Form {
         let api = match self.value(API) {
             // Anthropic speaks only its own format.
             api if api == API_AUTO
-                || matches!(provider, Provider::Anthropic | Provider::Chatgpt | Provider::Xai) =>
+                || matches!(
+                    provider,
+                    Provider::Anthropic | Provider::Chatgpt | Provider::Xai
+                ) =>
             {
                 provider.api_for(&self.model()?).name().to_owned()
             }
