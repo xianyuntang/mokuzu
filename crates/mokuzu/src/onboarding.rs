@@ -57,6 +57,8 @@ const COPILOT_MODELS: &[&str] = &[
     "claude-haiku-5.5",
 ];
 const CHATGPT_MODELS: &[&str] = &["gpt-6.1-sol", "gpt-6-luna"];
+const XAI: &str = "xAI Grok (xAI sign-in)";
+const XAI_MODELS: &[&str] = &["grok-4.7", "grok-4.20-0309-non-reasoning"];
 const OPENROUTER: &str = "OpenRouter";
 /// A few OpenRouter model IDs; any `vendor/model` it lists works through Custom….
 const OPENROUTER_MODELS: &[&str] = &[
@@ -252,6 +254,7 @@ fn models(provider: Provider) -> &'static [&'static str] {
         Provider::GithubCopilot => COPILOT_MODELS,
         Provider::Chatgpt => CHATGPT_MODELS,
         Provider::Openrouter => OPENROUTER_MODELS,
+        Provider::Xai => XAI_MODELS,
     }
 }
 
@@ -262,6 +265,7 @@ fn provider_name(provider: Provider) -> &'static str {
         Provider::GithubCopilot => GITHUB_COPILOT,
         Provider::Chatgpt => CHATGPT,
         Provider::Openrouter => OPENROUTER,
+        Provider::Xai => XAI,
     }
 }
 
@@ -327,6 +331,7 @@ impl Form {
                     OPENROUTER,
                     GITHUB_COPILOT,
                     CHATGPT,
+                    XAI,
                 ])),
                 provider_name(provider).to_owned(),
             ),
@@ -941,6 +946,7 @@ impl Form {
             GITHUB_COPILOT => Provider::GithubCopilot,
             CHATGPT => Provider::Chatgpt,
             OPENROUTER => Provider::Openrouter,
+            XAI => Provider::Xai,
             _ => Provider::OpencodeGo,
         }
     }
@@ -1090,7 +1096,7 @@ impl Form {
         let api = match self.value(API) {
             // Anthropic speaks only its own format.
             api if api == API_AUTO
-                || matches!(provider, Provider::Anthropic | Provider::Chatgpt) =>
+                || matches!(provider, Provider::Anthropic | Provider::Chatgpt | Provider::Xai) =>
             {
                 provider.api_for(&self.model()?).name().to_owned()
             }
@@ -1788,7 +1794,8 @@ fn help(i: usize) -> (&'static str, &'static str) {
              internet need a tunnel in front of it. Takes effect when mokuzu next starts."
         }
         PROVIDER => {
-            "OpenCode Go, Anthropic, and OpenRouter use API keys. For GitHub Copilot or OpenAI ChatGPT, \
+            "OpenCode Go, Anthropic, and OpenRouter use API keys. For GitHub Copilot, OpenAI ChatGPT, \
+             or xAI Grok (SuperGrok or X Premium, the same sign-in as Grok Voice), \
              choose Sign in… or press ^L to authorize in your browser. OAuth credentials \
              stay separate from API keys and from other providers."
         }
@@ -2484,6 +2491,25 @@ mod tests {
         assert!(reopened.value(KEY).is_empty());
         let config = Config::parse(&render_toml(&reopened.answers().unwrap())).unwrap();
         assert_eq!(config.provider, Provider::GithubCopilot);
+    }
+
+    #[test]
+    fn xai_provider_signs_in_and_renders_responses() {
+        let mut form = Form::new(None).unwrap();
+        form.fields[TOKEN].value = "discord-token".to_owned();
+        form.fields[USERS].value = "1".to_owned();
+        form.fields[PROVIDER].value = XAI.to_owned();
+        form.switch_provider(Provider::OpencodeGo);
+        form.step = STEP_MODEL;
+        form.check_step(STEP_MODEL).unwrap();
+        assert!(!form.visible().contains(&KEY));
+        assert!(matches!(form.sign_in(), Some(SignIn::Model(Provider::Xai))));
+        assert_eq!(form.value(MODEL), XAI_MODELS[0]);
+        let config = Config::parse(&render_toml(&form.answers().unwrap())).unwrap();
+        assert_eq!(config.provider, Provider::Xai);
+        assert_eq!(config.api, Api::Responses);
+        assert_eq!(config.base_url, config::XAI_BASE_URL);
+        assert_eq!(Form::new(Some(&config)).unwrap().value(PROVIDER), XAI);
     }
 
     #[test]

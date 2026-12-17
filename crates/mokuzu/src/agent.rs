@@ -74,7 +74,7 @@ impl std::error::Error for Stopped {}
 /// How long a new model gets to answer its test request before a switch is refused.
 const PING_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one model request may take, reply included; replies are not streamed.
-const MODEL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const MODEL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Where the agent talks to the user: a Discord channel.
 pub trait Io {

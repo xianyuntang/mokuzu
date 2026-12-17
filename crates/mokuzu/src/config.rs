@@ -18,6 +18,7 @@ pub use migrate::migrate;
 pub const DEFAULT_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const XAI_BASE_URL: &str = "https://api.x.ai/v1";
 pub const DEFAULT_MAX_TOKENS: u32 = 16_000;
 pub const DEFAULT_COMPACT_AT_TOKENS: usize = 200_000;
 pub const MIN_COMPACT_AT_TOKENS: usize = 10_000;
@@ -176,19 +177,23 @@ pub enum Provider {
     Chatgpt,
     /// OpenRouter, one API key for many vendors' models (`vendor/model` IDs).
     Openrouter,
+    /// Grok models on a SuperGrok or X Premium subscription, through the `mokuzu login xai`
+    /// sign-in Grok Voice uses too.
+    Xai,
 }
 
 impl Provider {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OpencodeGo,
         Self::Anthropic,
         Self::GithubCopilot,
         Self::Chatgpt,
         Self::Openrouter,
+        Self::Xai,
     ];
 
     pub fn uses_oauth(self) -> bool {
-        matches!(self, Self::GithubCopilot | Self::Chatgpt)
+        matches!(self, Self::GithubCopilot | Self::Chatgpt | Self::Xai)
     }
 
     /// Default wire format. Copilot can override this for models with different endpoint support.
@@ -207,7 +212,7 @@ impl Provider {
                 Api::Responses
             }
             Self::GithubCopilot => Api::Openai,
-            Self::Chatgpt => Api::Responses,
+            Self::Chatgpt | Self::Xai => Api::Responses,
             Self::Openrouter => Api::Openai,
         }
     }
@@ -220,6 +225,7 @@ impl Provider {
             Self::GithubCopilot => "github-copilot",
             Self::Chatgpt => "chatgpt",
             Self::Openrouter => "openrouter",
+            Self::Xai => "xai",
         }
     }
 
@@ -230,6 +236,7 @@ impl Provider {
             Self::GithubCopilot => "https://api.githubcopilot.com",
             Self::Chatgpt => "https://chatgpt.com/backend-api/codex",
             Self::Openrouter => OPENROUTER_BASE_URL,
+            Self::Xai => XAI_BASE_URL,
         }
     }
 
@@ -240,6 +247,7 @@ impl Provider {
             Self::GithubCopilot => "gpt-4.1",
             Self::Chatgpt => "gpt-6.1-sol",
             Self::Openrouter => "anthropic/claude-sonnet-5.5",
+            Self::Xai => "grok-4.7",
         }
     }
 }
@@ -288,6 +296,7 @@ struct File {
     github_copilot: Option<ProviderSection>,
     chatgpt: Option<ProviderSection>,
     openrouter: Option<ProviderSection>,
+    xai: Option<ProviderSection>,
     #[serde(default)]
     tools: ToolsSection,
     #[serde(default)]
@@ -742,6 +751,7 @@ impl Config {
             (Provider::GithubCopilot, file.github_copilot),
             (Provider::Chatgpt, file.chatgpt),
             (Provider::Openrouter, file.openrouter),
+            (Provider::Xai, file.xai),
         ] {
             let Some(section) = section else { continue };
             let api_key = match section.api_key {
@@ -763,7 +773,7 @@ impl Config {
         if keys.is_empty() {
             bail!(
                 "add a model provider section: [opencode-go], [anthropic], [github-copilot], [chatgpt], \
-                 or [openrouter]"
+                 [openrouter], or [xai]"
             );
         }
         for (provider, key) in &keys {
@@ -841,8 +851,11 @@ impl Config {
         if provider == Provider::Anthropic && api != Api::Anthropic {
             bail!("[anthropic] only speaks model.api = \"anthropic\"");
         }
-        if provider == Provider::Chatgpt && api != Api::Responses {
-            bail!("[chatgpt] only speaks model.api = \"responses\"");
+        if matches!(provider, Provider::Chatgpt | Provider::Xai) && api != Api::Responses {
+            bail!(
+                "[{}] only speaks model.api = \"responses\"",
+                provider.section()
+            );
         }
         if provider == Provider::GithubCopilot && !matches!(api, Api::Openai | Api::Responses) {
             bail!("[github-copilot] requires model.api = \"openai\" or \"responses\"");
@@ -1062,6 +1075,18 @@ mod tests {
                 .as_str(),
             "keep-me"
         );
+    }
+
+    #[test]
+    fn xai_signs_in_and_speaks_only_responses() {
+        let base = "[model]\nname = \"grok-4.7\"\nprovider = \"xai\"\napi = \"responses\"\n";
+        let config = Config::parse(&format!("{base}[xai]\n")).unwrap();
+        assert_eq!(config.provider, Provider::Xai);
+        assert_eq!(config.base_url, XAI_BASE_URL);
+        assert!(config.api_key.as_str().is_empty());
+        let chat = base.replace("\"responses\"", "\"openai\"");
+        assert!(Config::parse(&format!("{chat}[xai]\n")).is_err());
+        assert!(Config::parse(&format!("{base}[xai]\napi_key = \"key\"\n")).is_err());
     }
 
     #[test]

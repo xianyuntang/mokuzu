@@ -1,13 +1,13 @@
 //! Subscription providers use Rig's OAuth clients and Mokuzu-owned credential files.
 //! Only explicit CLI or TUI sign-in may start a device flow; background requests fail promptly.
-//! xAI, for Grok Voice, has no Rig client, so its device flow and refresh live here.
+//! xAI, for Grok models and Grok Voice, has no Rig client, so its device flow and refresh live here.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -15,7 +15,7 @@ use rig_core::client::CompletionClient;
 use rig_core::completion::{
     CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
 };
-use rig_core::providers::{chatgpt, copilot};
+use rig_core::providers::{chatgpt, copilot, openai};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -44,10 +44,27 @@ pub(crate) enum Model {
         name: String,
     },
     Chatgpt(<chatgpt::Client as CompletionClient>::CompletionModel),
+    /// Grok over xAI's Responses API; the client is built per request with the current token.
+    Xai {
+        xai: Arc<Xai>,
+        http: reqwest::Client,
+        name: String,
+    },
 }
 
 impl Model {
     pub fn new(config: &Config) -> Result<Self> {
+        if config.provider == Provider::Xai {
+            return Ok(Self::Xai {
+                xai: Xai::shared(&config.path)?,
+                http: reqwest::Client::builder()
+                    .user_agent(concat!("mokuzu/", env!("CARGO_PKG_VERSION")))
+                    .timeout(crate::agent::MODEL_TIMEOUT)
+                    .build()
+                    .context("failed to build HTTP client")?,
+                name: config.model.clone(),
+            });
+        }
         let dir = credentials_dir(&config.path, config.provider)?;
         let mut clients = CLIENTS
             .get_or_init(Mutex::default)
@@ -84,6 +101,21 @@ impl Model {
                 model.completion(request).await
             }
             Self::Chatgpt(model) => model.completion(request).await,
+            Self::Xai { xai, http, name } => {
+                let token = xai
+                    .token()
+                    .await
+                    .map_err(|err| CompletionError::RequestError(err.into()))?;
+                openai::Client::builder()
+                    .api_key(token)
+                    .base_url(Provider::Xai.default_base_url())
+                    .http_client(http.clone())
+                    .build()
+                    .map_err(|err| CompletionError::RequestError(err.into()))?
+                    .completion_model(name)
+                    .completion(request)
+                    .await
+            }
         }
     }
 }
@@ -295,16 +327,33 @@ impl std::fmt::Debug for Xai {
     }
 }
 
+static XAI: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Xai>>>> = OnceLock::new();
+
 impl Xai {
+    /// The sign-in beside `config`, opened once per process and shared by the model and voice,
+    /// since only one holder may renew its rotating refresh token.
+    pub fn shared(config: &Path) -> Result<Arc<Self>> {
+        let mut open = XAI
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| anyhow::anyhow!("xAI sign-in cache is unavailable"))?;
+        if let Some(xai) = open.get(config) {
+            return Ok(Arc::clone(xai));
+        }
+        let xai = Arc::new(Self::open(config)?);
+        open.insert(config.to_owned(), Arc::clone(&xai));
+        Ok(xai)
+    }
+
     /// Loads the sign-in saved beside `config`.
-    pub fn open(config: &Path) -> Result<Self> {
+    fn open(config: &Path) -> Result<Self> {
         let dir = private_dir(config, "xai")?;
         let lease = lease(&dir)?;
         let path = dir.join("auth.json");
         let tokens = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .context("voice.provider = \"xai\" needs a sign-in: run `mokuzu login xai`")?;
+            .context("xAI needs a sign-in: run `mokuzu login xai`")?;
         Ok(Self {
             path,
             web: xai_web()?,
@@ -338,9 +387,9 @@ impl Xai {
         Ok(tokens.access_token.clone())
     }
 
-    /// Renews hourly even with no calls, so the refresh token never sits unused long enough for
+    /// Renews hourly even when idle, so the refresh token never sits unused long enough for
     /// xAI to drop it (an 11-day idle one was rejected).
-    pub async fn keep_alive(self: std::sync::Arc<Self>) {
+    pub async fn keep_alive(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
@@ -474,6 +523,9 @@ pub async fn login_with_prompt(
     provider: Provider,
     on_prompt: impl Fn(String, String) + Send + Sync + 'static,
 ) -> Result<()> {
+    if provider == Provider::Xai {
+        return login_xai(config, on_prompt).await;
+    }
     let dir = credentials_dir(config, provider)?;
     let _lease = lease(&dir)?;
     match client_with_prompt(provider, &dir, true, on_prompt)? {

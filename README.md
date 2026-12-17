@@ -15,8 +15,8 @@ Mokuzu is an open-source personal AI assistant that runs on your own machine, su
 Raspberry Pi, and talks with you as a Discord bot, in text and in voice channels. It reads files
 and web pages, searches the web, remembers what you tell it, calls tools on MCP servers such as
 Linear or GitHub, runs code in a sandbox, and runs scheduled jobs and webhooks. It works with
-Claude through the Anthropic API, the models on OpenCode Go or OpenRouter, or GitHub Copilot and
-OpenAI ChatGPT subscriptions through OAuth. It is one Rust binary.
+Claude through the Anthropic API, the models on OpenCode Go or OpenRouter, or GitHub Copilot,
+OpenAI ChatGPT, and SuperGrok or X Premium (Grok) subscriptions through OAuth. It is one Rust binary.
 
 Mokuzu's own tools only read, except that it can write files, and run code in a sandbox, in its
 own workspace folder.
@@ -124,25 +124,27 @@ mokuzu install     # run the Discord bot in the background
 
 `mokuzu configure` writes `~/.config/mokuzu/config.toml`. Its **Discord** page takes the bot token
 and your user ID (see [Discord](#discord)), and its **Model** page your provider, API key, and
-model: OpenCode Go, Anthropic, or OpenRouter with an API key, or GitHub Copilot or OpenAI ChatGPT with OAuth
+model: OpenCode Go, Anthropic, or OpenRouter with an API key, or GitHub Copilot, OpenAI ChatGPT, or xAI Grok with OAuth
 (see below). Each provider keeps its own credentials, so switching between them never reuses
 another provider's key. Those two pages are required; voice
 calls, web search, MCP servers, and the rest are optional. `mokuzu` alone runs the bot in the
 foreground, as `mokuzu serve` does.
 
-### GitHub Copilot and OpenAI ChatGPT OAuth
+### GitHub Copilot, OpenAI ChatGPT, and xAI Grok OAuth
 
-On the **Model** page of `mokuzu configure`, select **GitHub Copilot (OAuth)** or
-**OpenAI ChatGPT (OAuth)** and choose **Sign in…** (or press **Ctrl+L**). The setup screen
+On the **Model** page of `mokuzu configure`, select **GitHub Copilot (OAuth)**,
+**OpenAI ChatGPT (OAuth)**, or **xAI Grok (xAI sign-in)** and choose **Sign in…** (or press
+**Ctrl+L**). The setup screen
 shows the verification URL and one-time code while you authorize in your browser. It returns
 to the form when sign-in succeeds; **Esc** cancels sign-in and keeps your unsaved settings.
-No API key is needed for these two providers.
+No API key is needed for these providers.
 
 You can also sign in from the command line before configuring the bot:
 
 ```sh
 mokuzu login github-copilot   # GitHub Copilot (OAuth)
 mokuzu login chatgpt          # OpenAI ChatGPT (OAuth); `login openai` is an alias
+mokuzu login xai              # xAI Grok, on a SuperGrok or X Premium subscription
 mokuzu configure
 mokuzu install
 ```
@@ -157,8 +159,9 @@ These integrations use the Copilot API and the ChatGPT Codex subscription backen
 Rig handles device-code polling, cached access tokens, and token renewal. Copilot defaults to
 Responses for GPT-5.6, GPT-6, and Codex models and Chat Completions for others; **Advanced → API
 format** can override that choice. ChatGPT uses Responses with streaming and no server
-storage. Mokuzu continues to execute tools through its own approval and sandbox mechanisms.
-Voice calls take an OpenAI API key, or the xAI sign-in below.
+storage. xAI Grok uses xAI's Responses API with the same sign-in as Grok Voice, so one
+`mokuzu login xai` covers both. Mokuzu continues to execute tools through its own approval and
+sandbox mechanisms. Voice calls take an OpenAI API key, or the xAI sign-in below.
 
 Credentials are kept in `oauth/github-copilot/` and `oauth/chatgpt/` beside the selected config
 file, with directories readable only by the owner (`0700`) and credential files `0600`.
@@ -406,7 +409,7 @@ OS. Other platforms build from source with `cargo install`.
 ### Which LLMs does it work with?
 
 Claude through an Anthropic API key, the models on OpenCode Go or OpenRouter, or models available to your
-GitHub Copilot or OpenAI ChatGPT subscription, chosen in `mokuzu configure`.
+GitHub Copilot, OpenAI ChatGPT, or SuperGrok / X Premium subscription, chosen in `mokuzu configure`.
 Voice calls and voice message transcripts also need an OpenAI API key or a SuperGrok or X
 Premium sign-in.
 

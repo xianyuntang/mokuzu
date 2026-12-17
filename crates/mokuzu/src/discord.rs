@@ -87,12 +87,16 @@ pub async fn serve(mut config: Config) -> Result<()> {
     let Some(discord) = config.discord.clone() else {
         bail!("`mokuzu serve` needs a [discord] section in the config");
     };
-    if let Some(voice) = &mut config.voice
-        && voice.provider == crate::config::VoiceProvider::Xai
-    {
-        let xai = Arc::new(crate::oauth::Xai::open(&config.path)?);
+    let voice_xai = config
+        .voice
+        .as_ref()
+        .is_some_and(|voice| voice.provider == crate::config::VoiceProvider::Xai);
+    if voice_xai || config.provider == crate::config::Provider::Xai {
+        let xai = crate::oauth::Xai::shared(&config.path)?;
         tokio::spawn(Arc::clone(&xai).keep_alive());
-        voice.xai = Some(xai);
+        if let Some(voice) = config.voice.as_mut().filter(|_| voice_xai) {
+            voice.xai = Some(xai);
+        }
     }
     let db = Db::open(&config.database_path)?;
     // MESSAGE_CONTENT is privileged: enable it for the bot in the Developer Portal, or connecting fails.

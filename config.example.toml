@@ -15,14 +15,15 @@ timezone = "Asia/Taipei"
 # OpenRouter: vendor/model IDs, e.g. anthropic/claude-sonnet-5.5, deepseek/deepseek-v4-pro.
 name = "minimax-m3"
 # Which provider section below is in use: "opencode-go", "anthropic", "openrouter",
-# "github-copilot", or "chatgpt". Each keeps its own credentials, so you can keep them and switch here.
+# "github-copilot", "chatgpt", or "xai". Each keeps its own credentials, so you can keep them and
+# switch here.
 provider = "opencode-go"
 # Endpoint format. "anthropic" (/messages), "openai" (/chat/completions), "responses"
 # (/responses), or "gemini" (generateContent). On OpenCode Go: minimax*/qwen*/claude* use
 # anthropic, gpt*/grok*/muse* responses, gemini* gemini, and everything else openai. Anthropic
 # speaks only "anthropic". Copilot defaults to "responses" for GPT-5.6, GPT-6, and Codex,
 # and "openai" for other models (including Claude). Override it in Advanced when needed.
-# ChatGPT uses only "responses". OpenRouter defaults to "openai" and also takes "anthropic" or
+# ChatGPT and xAI use only "responses". OpenRouter defaults to "openai" and also takes "anthropic" or
 # "responses".
 api = "anthropic"
 max_tokens = 16000
@@ -51,12 +52,16 @@ base_url = "https://opencode.ai/zen/go/v1"
 # api_key = "sk-or-..."
 # base_url = "https://openrouter.ai/api/v1"
 
-# Subscription OAuth: run `mokuzu login github-copilot` or `mokuzu login chatgpt`, then select
-# the matching model.provider and model.api above. No api_key; endpoints are fixed.
+# Subscription OAuth: run `mokuzu login github-copilot`, `mokuzu login chatgpt`, or
+# `mokuzu login xai`, then select the matching model.provider and model.api above. No api_key;
+# endpoints are fixed.
 # Example Copilot model: "gpt-4.1" (api = "openai"), or "gpt-6-luna" ("responses") if available.
 # [github-copilot]
 # Example ChatGPT model: "gpt-6.1-sol" (api = "responses").
 # [chatgpt]
+# Grok on a SuperGrok or X Premium subscription; the same sign-in Grok Voice uses.
+# Example model: "grok-4.7" (api = "responses").
+# [xai]
 
 # How MCP calls and settings changes get approved. "ask" asks you every time; "auto" lets the
 # reviewer `model` pass low-risk actions and asks you about the rest.
