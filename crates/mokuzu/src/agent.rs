@@ -145,10 +145,11 @@ pub(crate) enum Model {
 }
 
 impl Model {
-    /// `session` goes out as `x-opencode-session` so OpenCode Go can route and cache per conversation.
+    /// `session` goes out as `x-opencode-session` so OpenCode Go can route and cache per conversation,
+    /// and as `x-grok-conv-id` for xAI's sign-in, for the same reason.
     fn new(config: &Config, session: &str) -> Result<Self> {
         if config.provider.uses_oauth() {
-            return Ok(Self::OAuth(oauth::Model::new(config)?));
+            return Ok(Self::OAuth(oauth::Model::new(config, session)?));
         }
         let mut headers = HeaderMap::new();
         if config.provider == Provider::OpencodeGo {
@@ -219,6 +220,39 @@ impl Model {
     }
 
     pub(crate) async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, CompletionError> {
+        let (messages, tools) = (request.chat_history.len(), request.tools.len());
+        // Only Responses backends replay encrypted reasoning, so only they keep a copy to resend.
+        let result = if !matches!(self, Self::OAuth(_) | Self::Responses(_)) {
+            self.complete_once(request).await
+        } else {
+            match self.complete_once(request.clone()).await {
+                Err(err) if undecryptable(&err) => {
+                    tracing::warn!("resending without reasoning another account or provider made");
+                    self.complete_once(without_reasoning(request)).await
+                }
+                result => result,
+            }
+        };
+        if let Ok(response) = &result {
+            let usage = &response.usage;
+            tracing::info!(
+                messages,
+                tools,
+                input = usage.input_tokens,
+                cached = usage.cached_input_tokens,
+                cache_write = usage.cache_creation_input_tokens,
+                output = usage.output_tokens,
+                reasoning = usage.reasoning_tokens,
+                "model usage"
+            );
+        }
+        result
+    }
+
+    async fn complete_once(
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, CompletionError> {
@@ -305,6 +339,24 @@ impl Model {
         }
         unreachable!("the attempt loop only ends by returning")
     }
+}
+
+/// Whether the provider could not decrypt reasoning replayed from history: it was made by another
+/// account (after switching sign-ins) or another provider (after switching models).
+fn undecryptable(err: &CompletionError) -> bool {
+    err.provider_response_status().map(|status| status.as_u16()) == Some(400)
+        && err
+            .provider_response_body()
+            .is_some_and(|body| body.contains("encrypted_content"))
+}
+
+/// `request` with every reasoning block dropped from its history, and any assistant turn left
+/// empty by that.
+// shortcut: the stored history keeps the reasoning, so each later request in an old conversation
+// fails once before this resend; strip it from `messages` too if that extra 400 starts to matter.
+fn without_reasoning(mut request: CompletionRequest) -> CompletionRequest {
+    request.chat_history.retain_mut(compact::drop_reasoning);
+    request
 }
 
 /// Whether `err` is rig failing to parse an Anthropic-format reply whose `content` is `null`.
@@ -516,7 +568,10 @@ pub(crate) fn request(
         model: None,
         preamble: None,
         chat_history: std::iter::once(Message::system(system))
-            .chain(merge_users(messages))
+            .chain(merge_users(compact::trim_old(
+                messages,
+                compact::FULL_TURNS,
+            )))
             .collect(),
         documents: Vec::new(),
         tools: [
@@ -566,16 +621,14 @@ fn thinking(api: Api, effort: Effort) -> Option<Value> {
 
 /// `messages` with back-to-back user messages, like overheard chat older versions saved, folded into
 /// one, so roles alternate as providers expect.
-fn merge_users(messages: &[Message]) -> Vec<Message> {
+fn merge_users(messages: Vec<Message>) -> Vec<Message> {
     let mut merged: Vec<Message> = Vec::with_capacity(messages.len());
     for message in messages {
         match (merged.last_mut(), message) {
             (Some(Message::User { content: last }), Message::User { content }) => {
-                for part in content.iter() {
-                    last.push(part.clone());
-                }
+                last.extend(content);
             }
-            _ => merged.push(message.clone()),
+            (_, message) => merged.push(message),
         }
     }
     merged
@@ -1084,7 +1137,9 @@ impl Agent {
     /// uncompacted.
     async fn compact_if_needed(&mut self, prompt: &str, io: &mut impl Io) -> Result<()> {
         let budget = self.config.compact_at_tokens;
-        if compact::estimate_tokens(&self.messages) + prompt.chars().count() / 3 <= budget {
+        // Sized as requests send it; the new prompt isn't in `messages` yet, so one turn fewer is whole.
+        let sent = compact::trim_old(&self.messages, compact::FULL_TURNS - 1);
+        if compact::estimate_tokens(&sent) + prompt.chars().count() / 3 <= budget {
             return Ok(());
         }
         let cut = compact::split_point(&self.messages);
@@ -1526,7 +1581,7 @@ mod tests {
 
     #[test]
     fn merge_users_folds_back_to_back_user_messages() {
-        let merged = merge_users(&[
+        let merged = merge_users(vec![
             Message::assistant("hi"),
             Message::user("a"),
             Message::user("b"),
@@ -1707,6 +1762,103 @@ mod tests {
         assert!(null_content(&CompletionError::JsonError(err)));
         let other = serde_json::from_str::<Value>("{").expect_err("invalid JSON");
         assert!(!null_content(&CompletionError::JsonError(other)));
+    }
+
+    #[tokio::test]
+    async fn undecryptable_reasoning_is_dropped_and_the_request_resent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::install_tls_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Rejects requests replaying reasoning, like xAI after an account switch.
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let body = loop {
+                    let mut chunk = [0; 8192];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "request cut short");
+                    bytes.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().unwrap())
+                            })
+                            .unwrap();
+                        if body.len() >= length {
+                            break body.to_owned();
+                        }
+                    }
+                };
+                let (status, reply) = if body.contains("old-account-blob") {
+                    (
+                        "400 Bad Request",
+                        r#"{"code":"invalid-argument","error":"Could not decrypt the provided encrypted_content."}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "id": "resp_1", "object": "response", "created_at": 0,
+                            "status": "completed", "model": "grok-4.7",
+                            "output": [{"type": "message", "id": "msg_1", "role": "assistant",
+                                "status": "completed",
+                                "content": [{"type": "output_text", "text": "OK", "annotations": []}]}],
+                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                                "input_tokens_details": {"cached_tokens": 0},
+                                "output_tokens_details": {"reasoning_tokens": 0}}
+                        })
+                        .to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                bodies.push(body);
+            }
+            bodies
+        });
+        let mut config = Config::parse(&format!(
+            "[opencode-go]\napi_key = \"k\"\nbase_url = \"{url}\"\n"
+        ))
+        .unwrap();
+        config.api = Api::Responses;
+        let model = Model::new(&config, "test").unwrap();
+        let history = [
+            Message::user("hi"),
+            Message::Assistant {
+                id: None,
+                content: vec![
+                    // Real reasoning carries its `rs_` id; rig replays only reasoning that does.
+                    AssistantContent::Reasoning(
+                        rig_core::message::Reasoning::encrypted("old-account-blob")
+                            .with_id("rs_1".to_owned()),
+                    ),
+                    AssistantContent::text("hello"),
+                ],
+            },
+            Message::user("again"),
+        ];
+        let response = model
+            .complete(request(&config, "system", &history, &[]))
+            .await
+            .expect("the resend without reasoning succeeds");
+        assert!(!response.choice.is_empty());
+        let bodies = server.await.unwrap();
+        assert!(bodies[0].contains("old-account-blob"));
+        assert!(!bodies[1].contains("old-account-blob"));
+        assert!(
+            bodies[1].contains("hello"),
+            "the reply text stays in the history"
+        );
     }
 
     #[test]

@@ -97,17 +97,23 @@ impl Mcp {
             ..Self::default()
         };
         for (server, definitions) in started.into_iter().flatten() {
+            let size: usize = definitions
+                .iter()
+                .map(|d| serde_json::to_string(d).map_or(0, |s| s.chars().count()))
+                .sum();
             tracing::info!(
-                "MCP server {} offers {} tools",
+                "MCP server {} offers {} tools ({size} characters of definitions)",
                 server.name,
                 server.tools.len()
             );
-            if servers.get(&server.name).is_some_and(|c| c.on_demand) {
+            let on_demand = servers.get(&server.name).is_some_and(|c| c.on_demand);
+            // Crabs browse with their own copy of the browser, whether or not it was opened here.
+            if !server.approve && (!on_demand || server.name == BROWSER_SERVER) {
+                mcp.unapproved.extend(definitions.iter().cloned());
+            }
+            if on_demand {
                 mcp.on_demand.insert(server.name.clone(), definitions);
             } else {
-                if !server.approve {
-                    mcp.unapproved.extend(definitions.iter().cloned());
-                }
                 mcp.definitions.extend(definitions);
             }
             mcp.servers.push(server);
@@ -572,7 +578,7 @@ fn definition(exposed: &str, tool: &Tool) -> ToolDefinition {
 /// back to the model.
 fn describe(block: &ContentBlock) -> String {
     match block {
-        ContentBlock::Text(text) => text.text.clone(),
+        ContentBlock::Text(text) => unescape(&text.text),
         ContentBlock::Image(_) => "[image]".to_owned(),
         ContentBlock::Audio(_) => "[audio omitted]".to_owned(),
         ContentBlock::Resource(resource) => {
@@ -581,6 +587,17 @@ fn describe(block: &ContentBlock) -> String {
         ContentBlock::ResourceLink(link) => format!("[resource: {}]", link.uri),
         _ => "[unsupported content omitted]".to_owned(),
     }
+}
+
+/// `text` re-serialized when it is JSON that escapes non-ASCII (`\u81ea`, Python's `json.dumps`
+/// default): each escape costs the model several tokens, the character itself about one.
+fn unescape(text: &str) -> String {
+    if text.contains("\\u")
+        && let Ok(value) = serde_json::from_str::<Value>(text)
+    {
+        return value.to_string();
+    }
+    text.to_owned()
 }
 
 /// An image block as an image for the model, already base64 as providers take it.
@@ -815,5 +832,17 @@ mod tests {
     fn truncate_caps_output() {
         assert_eq!(truncate("ok".to_owned()), "ok");
         assert!(truncate("é".repeat(MAX_OUTPUT_CHARS + 1)).ends_with("[output truncated]"));
+    }
+
+    #[test]
+    fn unescape_restores_escaped_json_text_only() {
+        assert_eq!(
+            unescape(r#"{"title": "\u81ea\u7531\u5e2d", "q": "a\"b\\u"}"#),
+            r#"{"q":"a\"b\\u","title":"自由席"}"#
+        );
+        assert_eq!(unescape(r#""\u4e0a\u91ce\n""#), "\"上野\\n\"");
+        // Not JSON, or nothing escaped: left exactly as sent.
+        assert_eq!(unescape(r"path C:\users\x"), r"path C:\users\x");
+        assert_eq!(unescape("{\n  \"a\": 1\n}"), "{\n  \"a\": 1\n}");
     }
 }

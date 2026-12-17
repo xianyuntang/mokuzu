@@ -328,7 +328,8 @@ when = "Only for Chrome extensions, or when the user asks for Chrome. Web pages 
 
 Mokuzu has a browser built in: it starts [invisible-playwright-mcp](https://github.com/feder-cr/invisible_playwright_mcp),
 which drives a Firefox patched so sites see an ordinary browser, and keeps sign-ins in a
-profile, `stealthfox/` next to the database. Its tools reach the model as `browser__<tool>`. It
+profile, `stealthfox/` next to the database. Its tools reach the model as `browser__<tool>`, on
+demand: they stay out of the model's context until it opens the browser with `use_server`. It
 is on by default; turn it off, or have it ask, under **Built-in browser** on the **MCP** page of
 `mokuzu configure`, or in the config:
 

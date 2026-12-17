@@ -967,8 +967,12 @@ impl Config {
             url: None,
             token: None,
             approve: self.browser_approve,
-            on_demand: false,
-            when: String::new(),
+            // Its 20 tool definitions are about 30k characters, sent with every request once open.
+            on_demand: true,
+            when: "A real Firefox for web pages: signed-in sites, and pages that fetch_url can't \
+                   read (blocked, logins, JavaScript-heavy, forms, clicking). Read plain pages \
+                   with fetch_url first."
+                .to_owned(),
         }
     }
 }

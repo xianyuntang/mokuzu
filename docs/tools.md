@@ -205,7 +205,9 @@ Offered when `[webhook]` sets a port. Discord only.
 The built-in browser, on unless `[browser] enabled = false`. Mokuzu starts
 [invisible-playwright-mcp](https://github.com/feder-cr/invisible_playwright_mcp) with the other
 MCP servers, and the tools it offers (opening pages, clicking, typing, reading what is on the
-page) reach the model as `browser__<tool>`.
+page) reach the model as `browser__<tool>`. It is on demand: its tools stay out of the model's
+context until it opens the server with `use_server`, so conversations that never browse don't
+pay for them.
 
 - It drives a Firefox patched so sites see an ordinary browser, for signed-in sites and pages
   that block `fetch_url` or need JavaScript.

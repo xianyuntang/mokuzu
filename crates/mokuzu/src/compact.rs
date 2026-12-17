@@ -2,8 +2,10 @@
 //! `KEEP_TURNS` is replaced by a model-written summary with fixed sections, so requests stay within
 //! the model's context window.
 
+use std::collections::BTreeSet;
+
 use rig_core::message::{
-    AssistantContent, DocumentSourceKind, Message, ToolResultContent, UserContent,
+    AssistantContent, DocumentSourceKind, Message, ToolResult, ToolResultContent, UserContent,
 };
 
 /// Instructions for the summarizing request.
@@ -35,6 +37,9 @@ Drop pleasantries and output that no longer matters. Stay under 1500 words. Outp
 const SUMMARY_HEADER: &str = "[Summary of the earlier conversation, written when it was compacted]";
 /// Most recent turns kept verbatim; everything older is summarized.
 const KEEP_TURNS: usize = 2;
+/// Turns each request sends whole: the current one and the one before, so a follow-up still sees
+/// what the last reply was built from. Older turns go out trimmed (`trim_old`).
+pub const FULL_TURNS: usize = 2;
 /// Tool output characters kept per result in the transcript sent for summarizing.
 const MAX_TOOL_OUTPUT_CHARS: usize = 2_000;
 
@@ -77,15 +82,101 @@ fn starts_turn(message: &Message) -> bool {
     }))
 }
 
-/// Where to split `messages` so the last `KEEP_TURNS` turns stay verbatim. Everything before the
-/// returned index gets summarized; 0 when there is no older turn to summarize.
-pub fn split_point(messages: &[Message]) -> usize {
+/// Start of the last `keep` turns; 0 when no turn comes before them.
+fn turns_start(messages: &[Message], keep: usize) -> usize {
     let starts: Vec<usize> = (0..messages.len())
         .filter(|&i| starts_turn(&messages[i]))
         .collect();
-    match starts.len().checked_sub(KEEP_TURNS) {
+    match starts.len().checked_sub(keep) {
         Some(older) if older > 0 => starts[older],
         _ => 0,
+    }
+}
+
+/// Where to split `messages` so the last `KEEP_TURNS` turns stay verbatim. Everything before the
+/// returned index gets summarized; 0 when there is no older turn to summarize.
+pub fn split_point(messages: &[Message]) -> usize {
+    turns_start(messages, KEEP_TURNS)
+}
+
+/// Drops `message`'s reasoning; false when that leaves an assistant message empty, so it goes too.
+pub fn drop_reasoning(message: &mut Message) -> bool {
+    match message {
+        Message::Assistant { content, .. } => {
+            content.retain(|part| !matches!(part, AssistantContent::Reasoning(_)));
+            !content.is_empty()
+        }
+        _ => true,
+    }
+}
+
+/// Stands in for an image of an earlier turn; the reply that followed already says what it showed.
+const IMAGE_GONE: &str = "[image from an earlier turn, no longer attached]";
+
+/// `messages` as a request sends them: turns before the last `full_turns` lose their reasoning and
+/// images and keep only the start and end of long tool output. Their replies already carry what
+/// mattered, and the model can call the tool again for the rest. In the whole turns, a page
+/// snapshot a later one from the same tool replaced is cut the same way: the page has moved on.
+/// The stored history stays whole.
+pub fn trim_old(messages: &[Message], full_turns: usize) -> Vec<Message> {
+    let cut = turns_start(messages, full_turns);
+    let mut trimmed = messages[..cut].to_vec();
+    trimmed.retain_mut(drop_reasoning);
+    for message in &mut trimmed {
+        let Message::User { content } = message else {
+            continue;
+        };
+        for part in content {
+            match part {
+                UserContent::ToolResult(result) => {
+                    for item in &mut result.content {
+                        if let ToolResultContent::Image(_) = item {
+                            *item = ToolResultContent::text(IMAGE_GONE);
+                        }
+                    }
+                    shorten_result(result);
+                }
+                UserContent::Image(_) => *part = UserContent::text(IMAGE_GONE),
+                _ => {}
+            }
+        }
+    }
+    let mut recent = messages[cut..].to_vec();
+    let mut later = BTreeSet::new();
+    for message in recent.iter_mut().rev() {
+        let Message::User { content } = message else {
+            continue;
+        };
+        for part in content.iter_mut().rev() {
+            if let UserContent::ToolResult(result) = part
+                && result.name.ends_with("snapshot")
+                && !later.insert(result.name.clone())
+            {
+                shorten_result(result);
+            }
+        }
+    }
+    trimmed.append(&mut recent);
+    trimmed
+}
+
+/// Cuts each text of `result` to `MAX_TOOL_OUTPUT_CHARS`, keeping its start and end.
+fn shorten_result(result: &mut ToolResult) {
+    for item in &mut result.content {
+        let ToolResultContent::Text(text) = item else {
+            continue;
+        };
+        let total = text.text.chars().count();
+        if total <= MAX_TOOL_OUTPUT_CHARS {
+            continue;
+        }
+        let half = MAX_TOOL_OUTPUT_CHARS / 2;
+        let head: String = text.text.chars().take(half).collect();
+        let tail: String = text.text.chars().skip(total - half).collect();
+        text.text = format!(
+            "{head}\n[… {} characters of this earlier result cut; call the tool again if you need them …]\n{tail}",
+            total - MAX_TOOL_OUTPUT_CHARS
+        );
     }
 }
 
@@ -190,6 +281,71 @@ mod tests {
         );
         messages.extend(turn("next", "d"));
         assert_eq!(split_point(&messages), 4);
+    }
+
+    #[test]
+    fn trim_old_cuts_turns_before_the_full_ones() {
+        let long = format!("start{}end", "字".repeat(MAX_TOOL_OUTPUT_CHARS * 3));
+        let round = |prompt: &str, tool: &str| {
+            vec![
+                Message::User {
+                    content: vec![
+                        UserContent::text(prompt),
+                        UserContent::Image(rig_core::message::Image::default()),
+                    ],
+                },
+                Message::Assistant {
+                    id: None,
+                    content: vec![
+                        AssistantContent::reasoning("thinking"),
+                        AssistantContent::tool_call("c", tool, serde_json::json!({})),
+                    ],
+                },
+                Message::User {
+                    content: vec![UserContent::tool_result_for(
+                        rig_core::message::ToolCallId::mint(),
+                        None,
+                        tool,
+                        vec![ToolResultContent::text(long.clone())],
+                    )],
+                },
+                Message::assistant("answer"),
+            ]
+        };
+        let snapshot = "browser__browser_snapshot";
+        let messages = [
+            round("old", "fetch_url"),
+            round("previous", snapshot),
+            round("current", snapshot),
+        ]
+        .concat();
+        let trimmed = trim_old(&messages, FULL_TURNS);
+        let result = |m: &Message| match m {
+            Message::User { content } => match &content[0] {
+                UserContent::ToolResult(r) => r.content[0].as_text().map(str::to_owned),
+                _ => None,
+            },
+            _ => None,
+        };
+        let is_cut = |text: String| {
+            text.starts_with("start")
+                && text.ends_with("end")
+                && text.contains("call the tool again")
+                && text.chars().count() < MAX_TOOL_OUTPUT_CHARS + 100
+        };
+        // The old turn lost its image, its reasoning and most of its tool output; its tool call
+        // stays.
+        assert!(matches!(&trimmed[0], Message::User { content }
+                if matches!(&content[1], UserContent::Text(t) if t.text() == IMAGE_GONE)));
+        assert!(matches!(&trimmed[1], Message::Assistant { content, .. }
+                if matches!(content[..], [AssistantContent::ToolCall(_)])));
+        assert!(is_cut(result(&trimmed[2]).expect("old tool result")));
+        // The whole turns go out as stored, except the snapshot the current turn's replaced.
+        assert!(is_cut(result(&trimmed[6]).expect("replaced snapshot")));
+        assert_eq!(result(&trimmed[10]), Some(long.clone()));
+        assert_eq!(trimmed[4..6], messages[4..6]);
+        assert_eq!(trimmed[7..], messages[7..]);
+        assert_eq!(trim_old(&messages[..8], FULL_TURNS), messages[..8]);
     }
 
     #[test]

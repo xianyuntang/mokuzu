@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use reqwest::header::{HeaderMap, HeaderValue};
 use rig_core::client::CompletionClient;
 use rig_core::completion::{
     CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
@@ -48,12 +49,15 @@ pub(crate) enum Model {
     Xai {
         xai: Arc<Xai>,
         http: reqwest::Client,
+        /// `x-grok-conv-id`, which routes a conversation to the server holding its prompt cache.
+        headers: HeaderMap,
         name: String,
     },
 }
 
 impl Model {
-    pub fn new(config: &Config) -> Result<Self> {
+    /// `session` names the conversation, for providers that route by it to keep their cache.
+    pub fn new(config: &Config, session: &str) -> Result<Self> {
         if config.provider == Provider::Xai {
             return Ok(Self::Xai {
                 xai: Xai::shared(&config.path)?,
@@ -62,6 +66,10 @@ impl Model {
                     .timeout(crate::agent::MODEL_TIMEOUT)
                     .build()
                     .context("failed to build HTTP client")?,
+                headers: HeaderMap::from_iter([(
+                    reqwest::header::HeaderName::from_static("x-grok-conv-id"),
+                    HeaderValue::from_str(session).context("invalid session id")?,
+                )]),
                 name: config.model.clone(),
             });
         }
@@ -101,7 +109,12 @@ impl Model {
                 model.completion(request).await
             }
             Self::Chatgpt(model) => model.completion(request).await,
-            Self::Xai { xai, http, name } => {
+            Self::Xai {
+                xai,
+                http,
+                headers,
+                name,
+            } => {
                 let token = xai
                     .token()
                     .await
@@ -110,6 +123,7 @@ impl Model {
                     .api_key(token)
                     .base_url(Provider::Xai.default_base_url())
                     .http_client(http.clone())
+                    .http_headers(headers.clone())
                     .build()
                     .map_err(|err| CompletionError::RequestError(err.into()))?
                     .completion_model(name)
