@@ -518,6 +518,36 @@ pub async fn login(config: &Path, provider: Provider) -> Result<()> {
     Ok(())
 }
 
+/// Whether another process, such as a running `mokuzu serve`, holds the sign-in in
+/// `oauth/<section>`.
+pub fn in_use(config: &Path, section: &str) -> Result<bool> {
+    match lease(&private_dir(config, section)?) {
+        Ok(_) => Ok(false),
+        Err(err)
+            if err
+                .downcast_ref::<fs::TryLockError>()
+                .is_some_and(|err| matches!(err, fs::TryLockError::WouldBlock)) =>
+        {
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Forgets the sign-in in `oauth/<section>`, so the next sign-in may pick another account.
+pub fn sign_out(config: &Path, section: &str) -> Result<()> {
+    let dir = private_dir(config, section)?;
+    let _lease = lease(&dir)?;
+    // Every provider's token files; each directory holds only its own.
+    for name in ["access-token", "api-key.json", "auth.json"] {
+        match fs::remove_file(dir.join(name)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub async fn login_with_prompt(
     config: &Path,
     provider: Provider,
@@ -548,16 +578,35 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn config_path() -> PathBuf {
+        // Parallel tests can read the same clock tick, so a counter keeps their folders apart.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         std::env::temp_dir()
             .join(format!(
                 "mokuzu-oauth-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ))
             .join("config.toml")
+    }
+
+    #[test]
+    fn sign_out_waits_for_the_holder_then_forgets_the_tokens() {
+        let config = config_path();
+        let dir = credentials_dir(&config, Provider::Chatgpt).unwrap();
+        fs::write(dir.join("auth.json"), b"{\"tokens\":1}").unwrap();
+        let holder = lease(&dir).unwrap();
+        assert!(in_use(&config, "chatgpt").unwrap());
+        assert!(sign_out(&config, "chatgpt").is_err());
+        assert!(
+            dir.join("auth.json").exists(),
+            "a held sign-in must survive"
+        );
+        drop(holder);
+        assert!(!in_use(&config, "chatgpt").unwrap());
+        sign_out(&config, "chatgpt").unwrap();
+        assert!(!dir.join("auth.json").exists());
+        sign_out(&config, "chatgpt").unwrap();
+        fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 
     #[test]

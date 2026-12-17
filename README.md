@@ -137,7 +137,9 @@ On the **Model** page of `mokuzu configure`, select **GitHub Copilot (OAuth)**,
 **Ctrl+L**). The setup screen
 shows the verification URL and one-time code while you authorize in your browser. It returns
 to the form when sign-in succeeds; **Esc** cancels sign-in and keeps your unsaved settings.
-No API key is needed for these providers.
+No API key is needed for these providers. **Sign out** forgets the sign-in so the next
+**Sign in…** can use another account; if the background service holds the sign-in, configure
+pauses it and starts it again when you leave.
 
 You can also sign in from the command line before configuring the bot:
 

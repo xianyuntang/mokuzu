@@ -60,7 +60,9 @@ pub fn update() -> Result<()> {
     if !status.success() {
         bail!("update failed: {status}");
     }
-    restart_installed()?;
+    if restart_installed()? {
+        println!("restarted the background service");
+    }
     Ok(())
 }
 
@@ -69,7 +71,22 @@ pub fn restart() -> Result<()> {
     if !restart_installed()? {
         bail!("no background service is installed; run `mokuzu install` first");
     }
+    println!("restarted the background service");
     Ok(())
+}
+
+/// Stops the installed background service until `restart_installed`, e.g. so `mokuzu configure`
+/// can take over its sign-ins; false if none is installed.
+pub fn stop() -> Result<bool> {
+    let home = std::env::home_dir().context("cannot find home directory")?;
+    if cfg!(target_os = "macos") && plist_path(&home).exists() {
+        launchctl(&["unload", path_str(&plist_path(&home))?])?;
+    } else if cfg!(target_os = "linux") && unit_path(&home).exists() {
+        systemctl(&["stop", UNIT])?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Whether `mokuzu install` set up a background service that `/restart` can restart, or mokuzu
@@ -112,8 +129,9 @@ fn in_container() -> bool {
         .any(|path| Path::new(path).exists())
 }
 
-/// Restarts the background service if one is installed; false if there is none.
-fn restart_installed() -> Result<bool> {
+/// Restarts the background service if one is installed, starting it if stopped; false if there is
+/// none.
+pub fn restart_installed() -> Result<bool> {
     let home = std::env::home_dir().context("cannot find home directory")?;
     if cfg!(target_os = "macos") && plist_path(&home).exists() {
         let plist = plist_path(&home);
@@ -124,7 +142,6 @@ fn restart_installed() -> Result<bool> {
     } else {
         return Ok(false);
     }
-    println!("restarted the background service");
     Ok(true)
 }
 
@@ -264,13 +281,20 @@ fn systemctl(args: &[&str]) -> Result<()> {
     run("systemctl", &[&["--user"], args].concat())
 }
 
+/// Runs `program`, its output kept off the terminal (which `mokuzu configure` draws on) and put
+/// in the error if it fails.
 fn run(program: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(program)
+    let output = Command::new(program)
         .args(args)
-        .status()
+        .output()
         .with_context(|| format!("failed to run {program}"))?;
-    if !status.success() {
-        bail!("{program} {} failed: {status}", args.join(" "));
+    if !output.status.success() {
+        bail!(
+            "{program} {} failed: {}: {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     Ok(())
 }

@@ -15,6 +15,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListState, Padding, Parag
 
 use crate::config::{self, Api, Config, Effort, Provider, VoiceProvider};
 use crate::oauth;
+use crate::service;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
 /// Common OpenCode Go models; `config::Api::for_model` picks each one's endpoint format.
@@ -189,6 +190,7 @@ const MCP_FIRST: usize = 50;
 /// Focus value for the Save button under the fields.
 const BUTTON: usize = usize::MAX;
 const LOGIN: usize = usize::MAX - 1;
+const LOGOUT: usize = usize::MAX - 2;
 
 enum LoginUpdate {
     Prompt { url: String, code: String },
@@ -208,6 +210,14 @@ impl SignIn {
         match self {
             Self::Model(provider) => provider_name(provider),
             Self::Voice => VOICE_XAI,
+        }
+    }
+
+    /// The `oauth/<section>` its sign-in lives in; Grok models and Grok Voice share `xai`.
+    fn section(self) -> &'static str {
+        match self {
+            Self::Model(provider) => provider.section(),
+            Self::Voice => Provider::Xai.section(),
         }
     }
 }
@@ -243,8 +253,23 @@ struct Form {
     /// `NO_COLOR` is set: draw without colors, relying on the ✓ ✗ ● ▌ marks.
     plain: bool,
     login: Option<Login>,
+    /// The background service was stopped to free a sign-in; it starts again when configure
+    /// exits, with the new sign-in and settings.
+    stopped_service: bool,
     /// The voice provider whose defaults the voice URL, model, and voice fields hold.
     voice_fill: VoiceProvider,
+}
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        // Ends a sign-in still running first, so the service finds its sign-in free.
+        self.login = None;
+        if self.stopped_service
+            && let Err(err) = service::restart_installed()
+        {
+            eprintln!("failed to restart the background service: {err:#}");
+        }
+    }
 }
 
 fn models(provider: Provider) -> &'static [&'static str] {
@@ -702,6 +727,7 @@ impl Form {
             attempted: false,
             plain: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
             login: None,
+            stopped_service: false,
             voice_fill,
         })
     }
@@ -743,6 +769,7 @@ impl Form {
         (0..self.fields.len())
             .filter(|&i| self.shown(i))
             .chain(self.sign_in().map(|_| LOGIN))
+            .chain(self.sign_in().map(|_| LOGOUT))
             .chain([BUTTON])
             .collect()
     }
@@ -845,6 +872,7 @@ impl Form {
                     self.start_login(path);
                 }
                 KeyCode::Enter if self.focus == LOGIN => self.start_login(path),
+                KeyCode::Enter if self.focus == LOGOUT => self.sign_out(path),
                 KeyCode::Enter if self.focus == BUTTON => {
                     if let Some(config) = self.save(path)? {
                         return Ok(Some(config));
@@ -875,10 +903,39 @@ impl Form {
         }
     }
 
+    /// Takes `target`'s sign-in from the background service holding it, stopping the service
+    /// until configure exits; the error says what to stop when it can't.
+    fn free_sign_in(&mut self, target: SignIn, path: &Path) -> std::result::Result<(), String> {
+        let busy = || oauth::in_use(path, target.section()).map_err(|err| format!("{err:#}"));
+        if !busy()? {
+            return Ok(());
+        }
+        if !service::stop().map_err(|err| format!("{err:#}"))? {
+            return Err(
+                "a running mokuzu holds this sign-in; stop it first (in Docker: \
+                        `docker compose stop`)"
+                    .to_owned(),
+            );
+        }
+        self.stopped_service = true;
+        // The service lets go of the lock once it has exited.
+        for _ in 0..50 {
+            if !busy()? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err("the background service did not stop; try again".to_owned())
+    }
+
     fn start_login(&mut self, path: &Path) {
         let Some(target) = self.sign_in() else {
             return;
         };
+        if let Err(err) = self.free_sign_in(target, path) {
+            self.status = Line::from(format!("✗ {err}")).red();
+            return;
+        }
         let path = path.to_owned();
         let (sender, updates) = mpsc::channel();
         let task = tokio::runtime::Handle::current().spawn(async move {
@@ -899,6 +956,24 @@ impl Form {
             task,
             prompt: None,
         });
+    }
+
+    /// Forgets the current step's sign-in, so the next Sign in… may use another account.
+    fn sign_out(&mut self, path: &Path) {
+        let Some(target) = self.sign_in() else {
+            return;
+        };
+        let result = self.free_sign_in(target, path).and_then(|()| {
+            oauth::sign_out(path, target.section()).map_err(|err| format!("{err:#}"))
+        });
+        self.status = match result {
+            Ok(()) => Line::from(format!(
+                "✓ Signed out of {}. Sign in… to use another account.",
+                target.name()
+            ))
+            .green(),
+            Err(err) => Line::from(format!("✗ {err}")).red(),
+        };
     }
 
     fn cancel_login(&mut self) {
@@ -1441,8 +1516,12 @@ impl Form {
         let mut menu_anchor = None;
         for (row, &i) in rows.iter().enumerate() {
             let focused = i == self.focus;
-            if i == LOGIN {
-                let button = " Sign in… (^L) ";
+            if i == LOGIN || i == LOGOUT {
+                let button = if i == LOGIN {
+                    " Sign in… (^L) "
+                } else {
+                    " Sign out "
+                };
                 lines.push(Line::from(if focused {
                     button.black().on_cyan().bold()
                 } else {
@@ -1527,6 +1606,12 @@ impl Form {
             None if self.focus == LOGIN => (
                 "OAuth sign-in",
                 "Start browser authorization. The verification URL and one-time code appear here; Esc cancels while keeping your settings.",
+                "",
+            ),
+            None if self.focus == LOGOUT => (
+                "OAuth sign-out",
+                "Forget this sign-in so the next Sign in… can use another account. A running \
+                 background service is paused until you leave configure.",
                 "",
             ),
             None => (
