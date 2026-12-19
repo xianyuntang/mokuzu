@@ -125,7 +125,7 @@ impl<F: Fn(String)> Status for StatusFn<F> {
 
 /// Times a Gemini request is sent before a malformed response counts as an error.
 const GEMINI_TRIES: u32 = 3;
-/// Times a model request is sent while the provider reports it is busy or rate-limited.
+/// Times a model request is sent while the provider is unreachable, busy or rate-limited.
 const BUSY_TRIES: u32 = 5;
 /// Wait before the first resend; each later one doubles it, so 5s, 10s, 20s, 40s.
 const BUSY_BACKOFF: Duration = Duration::from_secs(5);
@@ -318,10 +318,10 @@ impl Model {
                     // 75–100% of the delay, so crabs hitting the same overload don't resend in step.
                     let jitter = RandomState::new().hash_one(attempt) % 250;
                     let wait = delay.mul_f64(0.75 + jitter as f64 / 1000.0);
-                    tracing::warn!(attempt, ?wait, "provider busy, resending: {err}");
+                    tracing::warn!(attempt, ?wait, "model request failed, resending: {err}");
                     status
                         .status(&format!(
-                            "⏳ provider busy; retrying in {}s ({attempt}/{})",
+                            "⏳ model request failed; retrying in {}s ({attempt}/{})",
                             wait.as_secs(),
                             BUSY_TRIES - 1
                         ))
@@ -365,23 +365,38 @@ fn null_content(err: &CompletionError) -> bool {
         if err.to_string().starts_with("invalid type: null, expected a sequence"))
 }
 
-/// Whether `err` says the provider is overloaded or rate-limited for now, so a resend may work.
+/// Whether a resend may work: anything but a client error. A 4xx (save rate limits) or a request
+/// rig could not build fails the same way every time.
 fn busy(err: &CompletionError) -> bool {
-    let status = err.provider_response_status().map(|status| status.as_u16());
+    use rig_core::http_client::Error as HttpError;
     let body = err.provider_response_body().unwrap_or_default();
     // A spent quota answers 429 too, but waiting a minute won't refill it.
     if body.contains("quota") || body.contains("usage_limit") {
         return false;
     }
-    matches!(status, Some(429 | 500 | 502 | 503 | 504 | 529))
-        || [
-            "overloaded",
-            "rate_limit",
-            "service_unavailable",
-            "server_error",
-        ]
-        .iter()
-        .any(|marker| body.contains(marker))
+    match err.provider_response_status().map(|status| status.as_u16()) {
+        Some(status) => status == 429 || status >= 500,
+        None => match err {
+            // Timeouts, resets, DNS, a cut stream: the provider never answered in full.
+            CompletionError::HttpError(err) => !matches!(
+                err,
+                HttpError::Protocol(_) | HttpError::InvalidHeaderValue(_)
+            ),
+            // A garbled reply.
+            CompletionError::JsonError(_) | CompletionError::ResponseError(_) => true,
+            // An error sent mid-stream carries no status, only its body to tell why.
+            CompletionError::ProviderResponse(_) => [
+                "overloaded",
+                "rate_limit",
+                "service_unavailable",
+                "server_error",
+            ]
+            .iter()
+            .any(|marker| body.contains(marker)),
+            // rig failed to build the request: unsupported content, bad URL, no token.
+            _ => false,
+        },
+    }
 }
 
 /// OpenCode Go serves Gemini under `/inference/go/google` instead of next to the other formats, so
@@ -1882,8 +1897,18 @@ mod tests {
             r#"{"code":"insufficient_quota"}"#
         )));
         assert!(!busy(&http(StatusCode::BAD_REQUEST, "bad tool schema")));
+        assert!(!busy(&http(StatusCode::NOT_FOUND, "no such model")));
+        assert!(busy(&http(StatusCode::from_u16(520).unwrap(), "")));
         assert!(!busy(&in_stream(
             r#"{"error":{"message":"invalid model"}}"#
+        )));
+        let timed_out = std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out");
+        assert!(busy(&CompletionError::HttpError(HttpError::Instance(
+            Box::new(timed_out)
+        ))));
+        assert!(busy(&CompletionError::ResponseError("cut off".into())));
+        assert!(!busy(&CompletionError::ProviderError(
+            "Unsupported message".into()
         )));
     }
 
