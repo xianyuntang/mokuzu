@@ -28,7 +28,8 @@ opus2 = "0.4.0"
 pdf-extract = "0.12.1"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "multipart", "rustls"] }
-rig-core = "0.42.0"
+rig-core = "0.47.2"
+rig-reqwest = { version = "0.47.2", default-features = false }
 rmcp = { version = "3.4.1", default-features = false, features = ["client", "server", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 rusqlite_migration = { version = "2.6.0", features = ["from-directory"] }

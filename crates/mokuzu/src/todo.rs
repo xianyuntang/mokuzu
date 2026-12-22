@@ -19,12 +19,12 @@ const MAX_STEPS: usize = 30;
 const MAX_STEP_CHARS: usize = 200;
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "todo".to_owned(),
-        description: "Write your step list for the current task, replacing the previous one. Send \
-                      every step each time, in order, with the ones finished marked done."
+    crate::agent::define_tool(
+        "todo",
+        "Write your step list for the current task, replacing the previous one. Send \
+                  every step each time, in order, with the ones finished marked done."
             .to_owned(),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "steps": {
@@ -41,7 +41,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["steps"],
         }),
-    }
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

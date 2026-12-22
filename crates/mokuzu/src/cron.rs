@@ -21,57 +21,53 @@ pub const SILENT: &str = "NO_REPLY";
 const AT_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "cron".to_owned(),
-        description: "Schedule a prompt to run on its own later, once or repeatedly; each run \
-                      starts a fresh conversation with no history and posts its reply here. \
-                      `add` needs `name`, `prompt`, and either `cron` (repeat) or `at` (once). `list` shows \
-                      every job; `remove` deletes one by `id` or `name`; `update` finds one the same way and \
-                      replaces its `prompt`, its timing (`cron` or `at`), or both; `run` finds one the same \
-                      way and runs it once now, as a trial, without changing its schedule. Times are in the user's time zone; \
-                      the date is in each message's [sent ...] stamp. To watch for something \
-                      (a merge, a price, a notice), add a repeating job whose prompt checks it, \
-                      replies NO_REPLY while nothing has changed, and once it happens tells the \
-                      user and removes this job."
-            .to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["add", "list", "remove", "update", "run"]},
-                "name": {
-                    "type": "string",
-                    "description": "For add: a short name for the job, in the user's language, e.g. `Morning news`. For remove, update, and run: the name of the job.",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "For add and update: what to do on each run, replacing the old one on update. Make it self-contained, in the user's language, and say which language to reply in; the run won't see this conversation.",
-                },
-                "cron": {
-                    "type": "string",
-                    "description": "For add and update: five-field cron expression (minute hour day month weekday), e.g. `0 9 * * 1-5`.",
-                },
-                "at": {
-                    "type": "string",
-                    "description": "For add and update: one run at this time, `YYYY-MM-DD HH:MM`.",
-                },
-                "id": {"type": "integer", "description": "For remove, update, and run: the job id from list; wins over `name`."},
+    crate::agent::define_tool("cron", "Schedule a prompt to run on its own later, once or repeatedly; each run \
+                  starts a fresh conversation with no history and posts its reply here. \
+                  `add` needs `name`, `prompt`, and either `cron` (repeat) or `at` (once). `list` shows \
+                  every job; `remove` deletes one by `id` or `name`; `update` finds one the same way and \
+                  replaces its `prompt`, its timing (`cron` or `at`), or both; `run` finds one the same \
+                  way and runs it once now, as a trial, without changing its schedule. Times are in the user's time zone; \
+                  the date is in each message's [sent ...] stamp. To watch for something \
+                  (a merge, a price, a notice), add a repeating job whose prompt checks it, \
+                  replies NO_REPLY while nothing has changed, and once it happens tells the \
+                  user and removes this job."
+        .to_owned(), json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["add", "list", "remove", "update", "run"]},
+            "name": {
+                "type": "string",
+                "description": "For add: a short name for the job, in the user's language, e.g. `Morning news`. For remove, update, and run: the name of the job.",
             },
-            "required": ["action"],
-        }),
-    }
+            "prompt": {
+                "type": "string",
+                "description": "For add and update: what to do on each run, replacing the old one on update. Make it self-contained, in the user's language, and say which language to reply in; the run won't see this conversation.",
+            },
+            "cron": {
+                "type": "string",
+                "description": "For add and update: five-field cron expression (minute hour day month weekday), e.g. `0 9 * * 1-5`.",
+            },
+            "at": {
+                "type": "string",
+                "description": "For add and update: one run at this time, `YYYY-MM-DD HH:MM`.",
+            },
+            "id": {"type": "integer", "description": "For remove, update, and run: the job id from list; wins over `name`."},
+        },
+        "required": ["action"],
+    }))
 }
 
 /// The cron tool inside a job's own run: it can only remove that job, so a watching job stops
 /// once what it watched for happens.
 pub fn remove_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "cron".to_owned(),
-        description: "Remove the scheduled job you are running as, so it never runs again. Call \
-                      it when the task says to stop or remove the job, e.g. once what it watches \
-                      for has happened."
+    crate::agent::define_tool(
+        "cron",
+        "Remove the scheduled job you are running as, so it never runs again. Call \
+                  it when the task says to stop or remove the job, e.g. once what it watches \
+                  for has happened."
             .to_owned(),
-        parameters: json!({"type": "object", "properties": {}}),
-    }
+        json!({"type": "object", "properties": {}}),
+    )
 }
 
 /// A job the cron tool asked for, already validated.

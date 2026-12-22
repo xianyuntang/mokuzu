@@ -1217,7 +1217,7 @@ mod tests {
         let names: Vec<String> = mcp
             .unapproved_tools()
             .iter()
-            .map(|t| t.name.clone())
+            .map(|t| t.name.to_string())
             .collect();
         assert_eq!(
             names,

@@ -101,15 +101,15 @@ fn pdf(bytes: &[u8]) -> Result<String> {
 }
 
 pub fn view_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "view_pdf".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "view_pdf",
+        format!(
             "Look at pages of a PDF as images, up to {MAX_PAGE_IMAGES} per call. Text read from a PDF \
-             can be garbled or out of order and leaves out figures, charts, and scanned pages, so \
-             view the pages whose layout, tables, or pictures matter. Give exactly one of `path` (a \
-             file on the user's machine) or `url` (a public PDF, or an attachment's URL)."
+         can be garbled or out of order and leaves out figures, charts, and scanned pages, so \
+         view the pages whose layout, tables, or pictures matter. Give exactly one of `path` (a \
+         file on the user's machine) or `url` (a public PDF, or an attachment's URL)."
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "The PDF file to view."},
@@ -121,7 +121,7 @@ pub fn view_tool() -> ToolDefinition {
                 },
             },
         }),
-    }
+    )
 }
 
 /// Runs one `view_pdf` call: text for the tool result, and the pages to show the model.

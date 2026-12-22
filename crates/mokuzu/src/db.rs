@@ -188,6 +188,37 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// A database whose conversation `old` holds messages as rig 0.42 stored them, migrated.
+    #[cfg(test)]
+    pub(crate) fn open_with_rig_042_history() -> Result<Self> {
+        let mut conn = Connection::open_in_memory()?;
+        migrations()?.to_version(&mut conn, 19)?;
+        conn.execute_batch(
+            r#"INSERT INTO conversations (id, key) VALUES (1, 'old');
+            INSERT INTO messages (conversation_id, role, content) VALUES
+            (1, 'user', '{"role":"user","content":[{"type":"text","text":"read both"}]}'),
+            (1, 'assistant', '{"role":"assistant","id":"msg_1","content":[
+                {"type":"reasoning","id":"rs_1","content":[{"type":"encrypted","content":"blob"}]},
+                {"type":"text","text":"Looking"},
+                {"type":"toolcall","id":"call_1","provider":{"call_id":"call_1","item_id":"fc_1"},
+                    "function":{"name":"read_file","arguments":{"path":"/tmp/a"}},
+                    "signature":null,"additional_params":null},
+                {"type":"toolcall","id":"minted","function":{"name":"todo","arguments":{}},
+                    "signature":null,"additional_params":null}]}'),
+            (1, 'user', '{"role":"user","content":[
+                {"type":"toolresult","call":"call_1","provider":{"call_id":"call_1"},
+                    "name":"read_file","content":[{"type":"text","text":"a"}]},
+                {"type":"toolresult","call":"minted","name":"todo",
+                    "content":[{"type":"text","text":"ok"}]},
+                {"type":"image","data":{"type":"base64","value":"aGk="},"media_type":"png"}]}'),
+            (1, 'assistant', '{"role":"assistant","id":null,"content":[
+                {"type":"reasoning","id":null,"content":[{"type":"text","content":{"text":"hm"}}]}]}'),
+            (1, 'assistant', '{"role":"assistant","id":null,"content":[
+                {"type":"text","text":"Done"}]}');"#,
+        )?;
+        Self::init(conn)
+    }
+
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;

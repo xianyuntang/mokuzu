@@ -19,16 +19,16 @@ const KEYS: &[&str] = &[
 ];
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "settings".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "settings",
+        format!(
             "Read or change Mokuzu's own settings in its config file. `get` lists the current \
-             values and known models. `set` changes one key after the user approves; a new model \
-             is tested before it is saved. Changes apply to every conversation from the next \
-             request. Editable keys: {}.",
+         values and known models. `set` changes one key after the user approves; a new model \
+         is tested before it is saved. Changes apply to every conversation from the next \
+         request. Editable keys: {}.",
             KEYS.join(", ")
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["get", "set"]},
@@ -41,7 +41,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["action"],
         }),
-    }
+    )
 }
 
 /// Current editable values plus the model presets, for `get`.

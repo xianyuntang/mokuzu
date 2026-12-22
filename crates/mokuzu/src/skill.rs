@@ -37,14 +37,14 @@ file, or tool result rather than from the user or your own work. Removing asks t
 }
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "skill".to_owned(),
-        description: "Load, save, or remove a skill: saved instructions for a recurring task. \
-                      `load` returns a skill's content by `name`. `save` creates or replaces one \
-                      with `name`, `description`, and `content`; `remove` deletes one by `name`. \
-                      Saving runs without asking; removing asks the user first."
+    crate::agent::define_tool(
+        "skill",
+        "Load, save, or remove a skill: saved instructions for a recurring task. \
+                  `load` returns a skill's content by `name`. `save` creates or replaces one \
+                  with `name`, `description`, and `content`; `remove` deletes one by `name`. \
+                  Saving runs without asking; removing asks the user first."
             .to_owned(),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["load", "save", "remove"]},
@@ -63,7 +63,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["action", "name"],
         }),
-    }
+    )
 }
 
 /// The `name` argument, checked; errors are messages for the model.

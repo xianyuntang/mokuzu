@@ -33,15 +33,15 @@ pub fn workspace(config: &Config) -> PathBuf {
 }
 
 pub fn write_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "write_file".to_owned(),
-        description: "Write a text file in your workspace folder, the only place you can write: \
-             notes, drafts, CSV, Markdown, HTML, code. `path` is relative to the workspace, \
-             like `reports/prices.csv`; folders are made as needed. Overwrites the file unless \
-             `append` is true. read_file, list_dir, and send_file reach it by the absolute path \
-             this returns, e.g. to send the user what you wrote."
+    crate::agent::define_tool(
+        "write_file",
+        "Write a text file in your workspace folder, the only place you can write: \
+         notes, drafts, CSV, Markdown, HTML, code. `path` is relative to the workspace, \
+         like `reports/prices.csv`; folders are made as needed. Overwrites the file unless \
+         `append` is true. read_file, list_dir, and send_file reach it by the absolute path \
+         this returns, e.g. to send the user what you wrote."
             .to_owned(),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path inside the workspace."},
@@ -53,7 +53,7 @@ pub fn write_tool() -> ToolDefinition {
             },
             "required": ["path", "content"],
         }),
-    }
+    )
 }
 
 /// Runs one `write_file` call; failures come back as text for the model.
@@ -115,14 +115,14 @@ async fn write_text(config: &Config, args: &Value) -> Result<String> {
 }
 
 pub fn read_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "read_file".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "read_file",
+        format!(
             "Read a text file on the user's machine. Returns up to {MAX_CHARS} characters; for longer \
-             files, call again with the `offset` it gives you. Paths may be absolute, start with ~/, \
-             or be relative to the working directory. Hidden files and directories are refused."
+         files, call again with the `offset` it gives you. Paths may be absolute, start with ~/, \
+         or be relative to the working directory. Hidden files and directories are refused."
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "The file to read."},
@@ -133,40 +133,40 @@ pub fn read_tool() -> ToolDefinition {
             },
             "required": ["path"],
         }),
-    }
+    )
 }
 
 pub fn list_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "list_dir".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "list_dir",
+        format!(
             "List a directory on the user's machine: subdirectories end with /, files show their \
-             size. Up to {MAX_ENTRIES} entries; hidden entries are left out."
+         size. Up to {MAX_ENTRIES} entries; hidden entries are left out."
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {"path": {"type": "string", "description": "The directory to list."}},
             "required": ["path"],
         }),
-    }
+    )
 }
 
 pub fn send_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "send_file".to_owned(),
-        description: "Send the user a file as a chat attachment, e.g. an image they asked to see. \
-             Give exactly one of `path` (a file on the user's machine) or `url` (a public file to \
-             download and attach). For a public image, pasting its direct URL in the reply already \
-             shows it inline; use `url` only when the link would not display, like a hotlinked image."
+    crate::agent::define_tool(
+        "send_file",
+        "Send the user a file as a chat attachment, e.g. an image they asked to see. \
+         Give exactly one of `path` (a file on the user's machine) or `url` (a public file to \
+         download and attach). For a public image, pasting its direct URL in the reply already \
+         shows it inline; use `url` only when the link would not display, like a hotlinked image."
             .to_owned(),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "The file to send."},
                 "url": {"type": "string", "description": "The file to download and send."},
             },
         }),
-    }
+    )
 }
 
 /// The file a `send_file` call names: a file name for the attachment, and its bytes.

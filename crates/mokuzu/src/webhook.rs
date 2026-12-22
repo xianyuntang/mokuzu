@@ -21,17 +21,17 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const PATH_PREFIX: &str = "/hook/";
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "webhook".to_owned(),
-        description: "Make a webhook: a secret URL that outside services (GitHub, CI, a phone \
-                      shortcut) POST to, each POST running `prompt` on its own in a fresh \
-                      conversation with no history, with the request body attached, and posting \
-                      the reply here. Use it to react to events as they happen instead of \
-                      checking on a timer. `add` needs `name` and `prompt` and returns the URL to \
-                      give the user; `list` shows every webhook and its URL; `remove` deletes one \
-                      by `id` or `name`."
+    crate::agent::define_tool(
+        "webhook",
+        "Make a webhook: a secret URL that outside services (GitHub, CI, a phone \
+                  shortcut) POST to, each POST running `prompt` on its own in a fresh \
+                  conversation with no history, with the request body attached, and posting \
+                  the reply here. Use it to react to events as they happen instead of \
+                  checking on a timer. `add` needs `name` and `prompt` and returns the URL to \
+                  give the user; `list` shows every webhook and its URL; `remove` deletes one \
+                  by `id` or `name`."
             .to_owned(),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["add", "list", "remove"]},
@@ -47,7 +47,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["action"],
         }),
-    }
+    )
 }
 
 /// A new secret: 128 bits from the OS's secure random source, as hex.

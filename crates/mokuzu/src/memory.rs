@@ -37,14 +37,14 @@ pub enum Edit {
 }
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "memory".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "memory",
+        format!(
             "Add, replace, or remove a long-term memory entry about the user, shared by all of your \
-             conversations with them. Entries \
-             load before every message, so keep them short and high-signal. Total budget: {CHAR_LIMIT} characters."
+         conversations with them. Entries \
+         load before every message, so keep them short and high-signal. Total budget: {CHAR_LIMIT} characters."
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["add", "replace", "remove"]},
@@ -59,7 +59,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["action"],
         }),
-    }
+    )
 }
 
 /// Hits returned per history search, and characters kept of each.
@@ -67,23 +67,23 @@ pub const HISTORY_HITS: usize = 10;
 const HIT_CHARS: usize = 500;
 
 pub fn history_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "search_history".to_owned(),
-        description: "Search messages that are not in your context: earlier ones of this \
-                      conversation that a summary replaced, and your other conversations with \
-                      the user (other threads, DMs, voice calls, scheduled runs). Use it when the \
-                      user refers to something from before that you cannot see. Finds messages \
-                      containing every word of `query` (any language, ASCII case ignored), newest \
-                      first. Covers what the user and you wrote, not tool output."
+    crate::agent::define_tool(
+        "search_history",
+        "Search messages that are not in your context: earlier ones of this \
+                  conversation that a summary replaced, and your other conversations with \
+                  the user (other threads, DMs, voice calls, scheduled runs). Use it when the \
+                  user refers to something from before that you cannot see. Finds messages \
+                  containing every word of `query` (any language, ASCII case ignored), newest \
+                  first. Covers what the user and you wrote, not tool output."
             .to_owned(),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Words to look for, separated by spaces, e.g. `貓 名字`."},
             },
             "required": ["query"],
         }),
-    }
+    )
 }
 
 /// The words of a search_history call, or a problem for the model.

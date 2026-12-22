@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reqwest::header::{HeaderMap, HeaderValue};
-use rig_core::client::CompletionClient;
-use rig_core::completion::{
-    CompletionError, CompletionModel, CompletionRequest, CompletionResponse, FinishReason,
-    ToolDefinition, Usage,
-};
+use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason, ToolDefinition};
 use rig_core::message::{
-    AssistantContent, Image, Message, ToolCall, ToolResultContent, UserContent,
+    AssistantContent, Image, Message, ToolCall, ToolName, ToolResultContent, UserContent,
 };
-use rig_core::providers::{anthropic, gemini, openai};
+use rig_core::operation::Completion;
+use rig_core::providers::anthropic::{self, AnthropicConfig, ToolInputStreaming};
+use rig_core::providers::gemini::GeminiConfig;
+use rig_core::providers::openai::{self, OpenAIConfig};
+use rig_core::{DynModel, ProviderError};
+use rig_reqwest::ReqwestClient;
 use serde_json::Value;
 use tokio::sync::Notify;
 
@@ -130,18 +131,38 @@ const BUSY_TRIES: u32 = 5;
 /// Wait before the first resend; each later one doubles it, so 5s, 10s, 20s, 40s.
 const BUSY_BACKOFF: Duration = Duration::from_secs(5);
 
-type AnthropicModel = <anthropic::Client as CompletionClient>::CompletionModel;
-type OpenaiModel = <openai::CompletionsClient as CompletionClient>::CompletionModel;
-type ResponsesModel = <openai::Client as CompletionClient>::CompletionModel;
-type GeminiModel = <gemini::Client as CompletionClient>::CompletionModel;
+/// The result of a tool call whose arguments were cut off or not a JSON object. Rig passes on what
+/// it could read of them, but half a call must not run.
+pub(crate) const BAD_ARGUMENTS: &str =
+    "error: the arguments were not a complete JSON object; nothing ran, call the tool again";
+
+/// OpenCode Go's OpenAI formats: OpenAI's own rules, under the name rig's model catalog lists its
+/// models by. Rig's Go dialect has other paths than the base URL in people's configs.
+const GO_OPENAI: openai::wire::Dialect = {
+    let mut dialect = openai::wire::OPENAI;
+    dialect.name = "opencode-go";
+    dialect
+};
+/// OpenCode Go's Anthropic format. Rig's Go dialect would send a session id of its own.
+const GO_ANTHROPIC: anthropic::Dialect = anthropic::compatible("opencode-go", "", "", None);
+
+/// A tool offered to the model; `parameters` is the JSON schema of its arguments.
+pub(crate) fn define_tool(
+    name: &str,
+    description: impl Into<String>,
+    parameters: Value,
+) -> ToolDefinition {
+    let name = ToolName::new(name).expect("tool names are never empty");
+    ToolDefinition::new(name, description, parameters)
+}
 
 /// The configured model behind its provider's wire format.
 pub(crate) enum Model {
     OAuth(oauth::Model),
-    Anthropic(AnthropicModel),
-    Openai(OpenaiModel),
-    Responses(ResponsesModel),
-    Gemini(GeminiModel),
+    Key {
+        model: DynModel<Completion>,
+        api: Api,
+    },
 }
 
 impl Model {
@@ -163,69 +184,55 @@ impl Model {
             .user_agent(concat!("mokuzu/", env!("CARGO_PKG_VERSION")))
             // Keepalive catches a dead connection, not a provider that holds one open and never answers.
             .timeout(MODEL_TIMEOUT)
+            .default_headers(headers)
             .build()
             .context("failed to build HTTP client")?;
-        let key = config.api_key.as_str();
-        Ok(match config.api {
-            Api::Anthropic => Self::Anthropic(
-                anthropic::Client::builder()
-                    .api_key(key)
-                    .base_url(&config.base_url)
-                    .http_client(http)
-                    .http_headers(headers)
-                    .build()
-                    .context("failed to build Anthropic-format client")?
-                    .completion_model(&config.model)
-                    // Anthropic-format providers only cache what is marked; OpenAI-format ones cache
-                    // the longest shared prefix on their own.
-                    .with_automatic_caching(),
-            ),
-            Api::Openai => Self::Openai(
-                openai::Client::builder()
-                    .api_key(key)
-                    .base_url(&config.base_url)
-                    .http_client(http)
-                    .http_headers(headers)
-                    .build()
-                    .context("failed to build OpenAI-format client")?
-                    .completions_api()
-                    .completion_model(&config.model),
-            ),
-            Api::Responses => Self::Responses(
-                openai::Client::builder()
-                    .api_key(key)
-                    .base_url(&config.base_url)
-                    .http_client(http)
-                    .http_headers(headers)
-                    .build()
-                    .context("failed to build Responses-format client")?
-                    .completion_model(&config.model),
-            ),
-            Api::Gemini => Self::Gemini({
-                // rig sends the key only as `?key=`, which OpenCode Go doesn't read.
-                headers.insert(
-                    "x-goog-api-key",
-                    HeaderValue::from_str(key).context("invalid API key")?,
-                );
-                gemini::Client::builder()
-                    .api_key(key)
-                    .base_url(gemini_base_url(&config.base_url))
-                    .http_client(http)
-                    .http_headers(headers)
-                    .build()
-                    .context("failed to build Gemini-format client")?
-                    .completion_model(&config.model)
-            }),
+        let http = ReqwestClient::from(http);
+        let (key, model) = (config.api_key.as_str(), &config.model);
+        let openai = || {
+            let dialect = match config.provider {
+                Provider::Openrouter => &openai::wire::OPENROUTER,
+                _ => &GO_OPENAI,
+            };
+            OpenAIConfig::with_key(dialect, key).with_base_url(&config.base_url)
+        };
+        let model = match config.api {
+            Api::Anthropic => {
+                let dialect = match config.provider {
+                    Provider::Anthropic => &anthropic::ANTHROPIC,
+                    _ => &GO_ANTHROPIC,
+                };
+                let mut model = AnthropicConfig::with_key(dialect, key)
+                    .with_base_url(&config.base_url)
+                    .connect(http)
+                    .completion(model);
+                // Replies are not streamed, and gateways may not know the field that asks for it.
+                model.wire = model
+                    .wire
+                    .with_tool_input_streaming(ToolInputStreaming::Off);
+                model.erase()
+            }
+            Api::Openai => openai().connect(http).chat(model).erase(),
+            Api::Responses => openai().connect(http).responses(model).erase(),
+            Api::Gemini => GeminiConfig::new(key)
+                .with_base_url(gemini_base_url(&config.base_url))
+                .connect(http)
+                .completion(model)
+                .erase(),
+        };
+        Ok(Self::Key {
+            model,
+            api: config.api,
         })
     }
 
     pub(crate) async fn complete(
         &self,
         request: CompletionRequest,
-    ) -> Result<CompletionResponse, CompletionError> {
+    ) -> Result<CompletionResponse, ProviderError> {
         let (messages, tools) = (request.chat_history.len(), request.tools.len());
         // Only Responses backends replay encrypted reasoning, so only they keep a copy to resend.
-        let result = if !matches!(self, Self::OAuth(_) | Self::Responses(_)) {
+        let result = if matches!(self, Self::Key { api, .. } if *api != Api::Responses) {
             self.complete_once(request).await
         } else {
             match self.complete_once(request.clone()).await {
@@ -254,49 +261,40 @@ impl Model {
 
     async fn complete_once(
         &self,
-        request: CompletionRequest,
-    ) -> Result<CompletionResponse, CompletionError> {
-        match self {
-            Self::OAuth(model) => model.complete(request).await,
-            Self::Anthropic(model) => match model.completion(request).await {
-                // Some Anthropic-format providers (MiniMax on OpenCode Go) send `"content": null`
-                // for an empty reply, which rig rejects; it means the same as an empty list.
-                Err(err) if null_content(&err) => {
-                    tracing::debug!("empty Anthropic-format reply sent as null content");
-                    Ok(CompletionResponse::new(
-                        Vec::new(),
-                        Usage::new(),
-                        "anthropic",
-                    ))
-                }
-                result => result,
-            },
-            Self::Openai(model) => model.completion(request).await,
-            Self::Responses(model) => {
-                // Turns answered by another model keep that provider's message id, which the
-                // Responses API rejects unless it is one of its own.
-                let mut request = request;
-                for message in &mut request.chat_history {
-                    if let Message::Assistant { id, .. } = message
-                        && id.as_deref().is_some_and(|id| !id.starts_with("msg"))
-                    {
-                        *id = None;
-                    }
-                }
-                model.completion(request).await
+        mut request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let (model, api) = match self {
+            Self::OAuth(model) => return model.complete(request).await,
+            Self::Key { model, api } => (model, *api),
+        };
+        match api {
+            // Anthropic-format providers only cache what is marked; OpenAI-format ones cache the
+            // longest shared prefix on their own. Rig's own `cache` option refuses providers it
+            // has no mapping for, OpenCode Go among them.
+            Api::Anthropic => {
+                let params = request
+                    .additional_params
+                    .get_or_insert_with(|| serde_json::json!({}));
+                params["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                model.call(request).await
             }
-            Self::Gemini(model) => {
+            Api::Openai | Api::Responses => model.call(request).await,
+            Api::Gemini => {
                 // Gemini now and then stops on a garbled tool call; asking again usually works.
                 let mut tries = 1;
                 loop {
-                    match model.completion(request.clone()).await {
-                        Err(CompletionError::ResponseError(err))
-                            if tries < GEMINI_TRIES && err.contains("finish_reason=Malformed") =>
-                        {
-                            tracing::warn!("retrying a malformed Gemini response: {err}");
+                    let response = model.call(request.clone()).await?;
+                    match response.finish_reason() {
+                        Some(FinishReason::Other(reason)) if reason.starts_with("MALFORMED") => {
+                            if tries == GEMINI_TRIES {
+                                return Err(ProviderError::Response(format!(
+                                    "Gemini stopped with {reason}"
+                                )));
+                            }
+                            tracing::warn!("retrying a malformed Gemini response: {reason}");
                             tries += 1;
                         }
-                        result => return result,
+                        _ => return Ok(response),
                     }
                 }
             }
@@ -343,7 +341,7 @@ impl Model {
 
 /// Whether the provider could not decrypt reasoning replayed from history: it was made by another
 /// account (after switching sign-ins) or another provider (after switching models).
-fn undecryptable(err: &CompletionError) -> bool {
+fn undecryptable(err: &ProviderError) -> bool {
     err.provider_response_status().map(|status| status.as_u16()) == Some(400)
         && err
             .provider_response_body()
@@ -355,48 +353,33 @@ fn undecryptable(err: &CompletionError) -> bool {
 // shortcut: the stored history keeps the reasoning, so each later request in an old conversation
 // fails once before this resend; strip it from `messages` too if that extra 400 starts to matter.
 fn without_reasoning(mut request: CompletionRequest) -> CompletionRequest {
-    request.chat_history.retain_mut(compact::drop_reasoning);
     request
-}
-
-/// Whether `err` is rig failing to parse an Anthropic-format reply whose `content` is `null`.
-fn null_content(err: &CompletionError) -> bool {
-    matches!(err, CompletionError::JsonError(err)
-        if err.to_string().starts_with("invalid type: null, expected a sequence"))
+        .chat_history
+        .retain_mut(|message| compact::drop_reasoning(Arc::make_mut(message)));
+    request
 }
 
 /// Whether a resend may work: anything but a client error. A 4xx (save rate limits) or a request
 /// rig could not build fails the same way every time.
-fn busy(err: &CompletionError) -> bool {
-    use rig_core::http_client::Error as HttpError;
+fn busy(err: &ProviderError) -> bool {
     let body = err.provider_response_body().unwrap_or_default();
     // A spent quota answers 429 too, but waiting a minute won't refill it.
     if body.contains("quota") || body.contains("usage_limit") {
         return false;
     }
-    match err.provider_response_status().map(|status| status.as_u16()) {
-        Some(status) => status == 429 || status >= 500,
-        None => match err {
-            // Timeouts, resets, DNS, a cut stream: the provider never answered in full.
-            CompletionError::HttpError(err) => !matches!(
-                err,
-                HttpError::Protocol(_) | HttpError::InvalidHeaderValue(_)
-            ),
-            // A garbled reply.
-            CompletionError::JsonError(_) | CompletionError::ResponseError(_) => true,
-            // An error sent mid-stream carries no status, only its body to tell why.
-            CompletionError::ProviderResponse(_) => [
+    err.is_retryable()
+        // A garbled reply, which rig counts as final.
+        || matches!(err, ProviderError::Json(_) | ProviderError::Response(_))
+        // An error sent mid-stream carries no status, only its body to tell why.
+        || (err.provider_response_status().is_none()
+            && [
                 "overloaded",
                 "rate_limit",
                 "service_unavailable",
                 "server_error",
             ]
             .iter()
-            .any(|marker| body.contains(marker)),
-            // rig failed to build the request: unsupported content, bad URL, no token.
-            _ => false,
-        },
-    }
+            .any(|marker| body.contains(marker)))
 }
 
 /// OpenCode Go serves Gemini under `/inference/go/google` instead of next to the other formats, so
@@ -444,26 +427,16 @@ impl Reviewer for Review {
             .complete_retrying(request, &mut StatusFn(|_| {}))
             .await
             .context("review request failed")?;
-        Ok(response
-            .choice
-            .iter()
-            .filter_map(|content| match content {
-                AssistantContent::Text(text) => Some(text.text()),
-                _ => None,
-            })
-            .collect())
+        Ok(response.text())
     }
 }
 
 impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::OAuth(_) => "Model::OAuth",
-            Self::Anthropic(_) => "Model::Anthropic",
-            Self::Openai(_) => "Model::Openai",
-            Self::Responses(_) => "Model::Responses",
-            Self::Gemini(_) => "Model::Gemini",
-        })
+        match self {
+            Self::OAuth(_) => f.write_str("Model::OAuth"),
+            Self::Key { api, .. } => write!(f, "Model::{api:?}"),
+        }
     }
 }
 
@@ -579,40 +552,37 @@ pub(crate) fn request(
     messages: &[Message],
     extra: &[ToolDefinition],
 ) -> CompletionRequest {
-    CompletionRequest {
-        model: None,
-        preamble: None,
-        chat_history: std::iter::once(Message::system(system))
-            .chain(merge_users(compact::trim_old(
-                messages,
-                compact::FULL_TURNS,
-            )))
-            .collect(),
-        documents: Vec::new(),
-        tools: [
-            files::read_tool(),
-            files::list_tool(),
-            files::write_tool(),
-            document::view_tool(),
-            memory::tool(),
-            memory::history_tool(),
-            skill::tool(),
-            manual::tool(),
-            todo::tool(),
-            fetch::tool(),
-            settings::tool(),
-        ]
-        .into_iter()
-        .chain(config.search.is_some().then(search::tool))
-        .chain(extra.iter().cloned())
-        .collect(),
-        temperature: None,
-        max_tokens: Some(u64::from(config.max_tokens)),
-        tool_choice: None,
-        additional_params: thinking(config.api, config.effort),
-        output_schema: None,
-        record_telemetry_content: false,
-    }
+    let mut request = CompletionRequest::new(Message::system(system))
+        .tools(
+            [
+                files::read_tool(),
+                files::list_tool(),
+                files::write_tool(),
+                document::view_tool(),
+                memory::tool(),
+                memory::history_tool(),
+                skill::tool(),
+                manual::tool(),
+                todo::tool(),
+                fetch::tool(),
+                settings::tool(),
+            ]
+            .into_iter()
+            .chain(config.search.is_some().then(search::tool))
+            .chain(extra.iter().cloned()),
+        )
+        .max_tokens(u64::from(config.max_tokens))
+        // Rig leaves a turn that ended for a reason it doesn't know out of every later request.
+        .accept_unknown_finish_reasons(true);
+    request.chat_history.extend(
+        merge_users(compact::trim_old(messages, compact::FULL_TURNS))
+            .into_iter()
+            .map(Arc::new),
+    );
+    // After a model switch, the last turns' reasoning goes out as reasoning, not as reply text.
+    request.foreign_reasoning = true;
+    request.additional_params = thinking(config.api, config.effort);
+    request
 }
 
 /// The request fields that set `effort` in `api`'s format; `None` for `Effort::Auto`. Chat
@@ -1173,14 +1143,7 @@ impl Agent {
         );
         request.tools.clear();
         let summary = match self.model.complete(request).await {
-            Ok(response) => response
-                .choice
-                .iter()
-                .filter_map(|content| match content {
-                    AssistantContent::Text(text) => Some(text.text()),
-                    _ => None,
-                })
-                .collect::<String>(),
+            Ok(response) => response.text(),
             Err(err) => {
                 tracing::warn!("compaction failed: {err:#}");
                 return io
@@ -1264,7 +1227,10 @@ impl Agent {
                 Some(FinishReason::ContentFilter) => bail!("the provider filtered this response"),
                 _ => {}
             }
-            if response.choice.is_empty() {
+            if response.choice.iter().all(AssistantContent::is_blank) {
+                if let Some(error) = &response.error {
+                    bail!("the provider failed this response: {error}");
+                }
                 // After tool calls, some models end the turn with no content: nothing more to say.
                 if !ran_tools {
                     bail!("the model returned an empty response");
@@ -1284,10 +1250,7 @@ impl Agent {
                 }
             }
             // Keep the full content (reasoning included) so the provider can replay it.
-            self.messages.push(Message::Assistant {
-                id: response.message_id.clone(),
-                content: response.choice,
-            });
+            self.messages.extend(response.message());
             if calls.is_empty() {
                 // One reminder when the model stops with steps open, so it can't loop on them.
                 if !reminded && let Some(open) = todo::open(&steps) {
@@ -1306,24 +1269,23 @@ impl Agent {
             // Images can't go inside a tool result on every provider, so they follow the results.
             let mut images = Vec::new();
             for call in &calls {
+                let args = &call.function.arguments_value();
                 let output = match call.function.name.as_str() {
+                    _ if call.function.invalid_arguments.is_some() => BAD_ARGUMENTS.to_owned(),
                     "read_file" => {
-                        let args = &call.function.arguments;
                         if let Some(path) = args["path"].as_str() {
                             io.note(&format!("📄 reading: {path}")).await?;
                         }
                         files::read(&self.config, args).await
                     }
-                    "list_dir" => files::list(&self.config, &call.function.arguments).await,
+                    "list_dir" => files::list(&self.config, args).await,
                     "run_code" if sandbox::available() => {
-                        let args = &call.function.arguments;
                         let lines = args["code"].as_str().map_or(0, |c| c.lines().count());
                         io.note(&format!("🧪 running {lines} lines of code"))
                             .await?;
                         sandbox::run(&self.config, args).await
                     }
                     "write_file" => {
-                        let args = &call.function.arguments;
                         if let Some(path) = args["path"].as_str() {
                             io.note(&format!("✏️ writing: {path}")).await?;
                         }
@@ -1332,8 +1294,7 @@ impl Agent {
                     "send_file" => {
                         let sent = async {
                             let (name, bytes) =
-                                files::load(&self.config, &self.fetcher, &call.function.arguments)
-                                    .await?;
+                                files::load(&self.config, &self.fetcher, args).await?;
                             io.send_file(&name, bytes).await?;
                             anyhow::Ok(name)
                         };
@@ -1343,7 +1304,6 @@ impl Agent {
                         }
                     }
                     "view_pdf" => {
-                        let args = &call.function.arguments;
                         if let Some(source) = args["path"].as_str().or(args["url"].as_str()) {
                             io.note(&format!("🖼️ viewing: {source}")).await?;
                         }
@@ -1354,16 +1314,15 @@ impl Agent {
                     }
                     "desktop" => {
                         let (output, shots) =
-                            browser::run(&call.function.arguments, self.config.browser_approve, io)
-                                .await?;
+                            browser::run(args, self.config.browser_approve, io).await?;
                         images.extend(shots.into_iter().map(UserContent::Image));
                         output
                     }
-                    "memory" => self.remember(&call.function.arguments, io).await?,
-                    "search_history" => self.search_history(&call.function.arguments, io).await?,
-                    "skill" => self.skill(&call.function.arguments, io).await?,
-                    "manual" => manual::search(&call.function.arguments),
-                    "todo" => match todo::plan(&call.function.arguments) {
+                    "memory" => self.remember(args, io).await?,
+                    "search_history" => self.search_history(args, io).await?,
+                    "skill" => self.skill(args, io).await?,
+                    "manual" => manual::search(args),
+                    "todo" => match todo::plan(args) {
                         Ok(planned) => {
                             steps = planned;
                             let board = todo::render(&steps);
@@ -1372,15 +1331,14 @@ impl Agent {
                         }
                         Err(problem) => format!("error: {problem}"),
                     },
-                    "cron" if self.schedules() => self.cron(&call.function.arguments, io).await?,
+                    "cron" if self.schedules() => self.cron(args, io).await?,
                     "cron" if let Some(id) = self.job() => self.end_job(id, io).await?,
                     "webhook" => match self.webhooks() {
-                        Some(port) => self.webhook(port, &call.function.arguments, io).await?,
+                        Some(port) => self.webhook(port, args, io).await?,
                         None => "error: webhooks are off; set [webhook] port".to_owned(),
                     },
-                    "settings" => self.settings(&call.function.arguments, io).await?,
+                    "settings" => self.settings(args, io).await?,
                     "fetch_url" => {
-                        let args = &call.function.arguments;
                         if let Some(url) = args["url"].as_str() {
                             io.note(&format!("🌐 reading: {url}")).await?;
                         }
@@ -1388,9 +1346,7 @@ impl Agent {
                         images.extend(pages.into_iter().map(UserContent::Image));
                         output
                     }
-                    "web_search" if self.search.is_some() => {
-                        self.web_search(&call.function.arguments, io).await?
-                    }
+                    "web_search" if self.search.is_some() => self.web_search(args, io).await?,
                     "cast_crabs" => match &self.search {
                         Some(search) => {
                             let tools = swarm::Tools {
@@ -1400,13 +1356,11 @@ impl Agent {
                                 mcp: &self.mcp,
                             };
                             let now = now(self.config.timezone);
-                            swarm::run(&self.model, tools, &now, &call.function.arguments, io)
-                                .await?
+                            swarm::run(&self.model, tools, &now, args, io).await?
                         }
                         None => "error: cast_crabs needs web search configured".to_owned(),
                     },
                     "use_server" => {
-                        let args = &call.function.arguments;
                         let (output, tools) = self.mcp.open(args, &mut opened);
                         if !tools.is_empty() {
                             let server = args["server"].as_str().unwrap_or_default();
@@ -1415,11 +1369,7 @@ impl Agent {
                         }
                         output
                     }
-                    other => match self
-                        .mcp
-                        .call(other, &call.function.arguments, &opened, io)
-                        .await
-                    {
+                    other => match self.mcp.call(other, args, &opened, io).await {
                         Some(output) => {
                             let (output, shots) = output?;
                             images.extend(shots.into_iter().map(UserContent::Image));
@@ -1428,11 +1378,8 @@ impl Agent {
                         None => format!("error: unknown tool `{other}`"),
                     },
                 };
-                results.push(UserContent::tool_result_for(
-                    call.id.clone(),
-                    call.provider.clone(),
-                    call.function.name.clone(),
-                    vec![ToolResultContent::text(output)],
+                results.push(UserContent::ToolResult(
+                    call.result(vec![ToolResultContent::text(output)]),
                 ));
             }
             // All tool results go back in a single user message.
@@ -1457,15 +1404,8 @@ pub async fn title(config: &Config, text: &str) -> Result<String> {
         .complete(request)
         .await
         .context("title request failed")?;
-    let title: String = response
-        .choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.text()),
-            _ => None,
-        })
-        .collect();
-    Ok(title
+    Ok(response
+        .text()
         .trim()
         .trim_matches(['"', '\'', '「', '」', '*', '#'])
         .trim()
@@ -1484,14 +1424,7 @@ pub async fn ping(config: &Config) -> Result<String> {
             &[],
         ))
         .await?;
-    Ok(response
-        .choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.text()),
-            _ => None,
-        })
-        .collect())
+    Ok(response.text())
 }
 
 #[cfg(test)]
@@ -1526,8 +1459,15 @@ mod tests {
             let _ = model
                 .complete(request(&config, "system", &[Message::user("hi")], &[]))
                 .await;
-            let (_, body) = server.await.unwrap();
+            let (headers, body) = server.await.unwrap();
             assert_eq!(body.pointer(path), Some(&Value::from(want)), "{body}");
+            assert!(headers.contains("x-opencode-session: test"), "{headers}");
+            if api == Api::Anthropic {
+                assert!(headers.starts_with("POST /v1/messages "), "{headers}");
+                assert_eq!(body["cache_control"]["type"], "ephemeral", "{body}");
+            } else {
+                assert!(headers.contains("x-goog-api-key: k"), "{headers}");
+            }
         }
         let config = Config::parse("[opencode-go]\napi_key = \"k\"\n").unwrap();
         assert!(
@@ -1767,16 +1707,101 @@ mod tests {
         assert!(io.0.join("\n").to_ascii_lowercase().contains("nacilep"));
     }
 
-    #[test]
-    fn null_content_is_recognized() {
-        let reply = r#"{"content":null,"id":"msg_1","model":"minimax-m3","role":"assistant",
-            "stop_reason":"end_turn","stop_sequence":null,
-            "usage":{"input_tokens":1,"output_tokens":0}}"#;
-        let err = serde_json::from_str::<anthropic::completion::CompletionResponse>(reply)
-            .expect_err("rig rejects null content");
-        assert!(null_content(&CompletionError::JsonError(err)));
-        let other = serde_json::from_str::<Value>("{").expect_err("invalid JSON");
-        assert!(!null_content(&CompletionError::JsonError(other)));
+    /// The reply to one request to a local server that answers with `reply` in `api`'s format.
+    async fn answer(api: Api, reply: Value) -> CompletionResponse {
+        crate::install_tls_provider();
+        let (url, server) = crate::oauth::tests::reply_server(reply.to_string(), false).await;
+        let mut config = Config::parse(&format!(
+            "[opencode-go]\napi_key = \"k\"\nbase_url = \"{url}\"\n"
+        ))
+        .unwrap();
+        config.api = api;
+        let response = Model::new(&config, "test")
+            .unwrap()
+            .complete(request(&config, "system", &[Message::user("hi")], &[]))
+            .await
+            .expect("the reply is readable");
+        let (_, body) = server.await.unwrap();
+        if api == Api::Openai {
+            assert_eq!(body["messages"][0]["role"], "system", "{body}");
+            assert_eq!(body["messages"][1]["role"], "user", "{body}");
+        }
+        response
+    }
+
+    /// MiniMax on OpenCode Go sends `"content": null` for an empty reply.
+    #[tokio::test]
+    async fn null_anthropic_content_is_an_empty_reply() {
+        let response = answer(
+            Api::Anthropic,
+            serde_json::json!({"content": null, "id": "msg_1", "model": "minimax-m3",
+                "type": "message", "role": "assistant", "stop_reason": "end_turn",
+                "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 0}}),
+        )
+        .await;
+        assert!(response.choice.iter().all(AssistantContent::is_blank));
+    }
+
+    /// DeepSeek on OpenCode Go sends its reasoning fields as `null` when it did not reason.
+    #[tokio::test]
+    async fn null_reasoning_details_leave_the_tool_call_readable() {
+        let reply = |arguments: &str| {
+            serde_json::json!({"id": "req-1", "object": "chat.completion", "created": 1,
+                "model": "deepseek-v4.1-flash", "choices": [{"index": 0,
+                    "finish_reason": "tool_calls", "logprobs": null, "message": {
+                        "role": "assistant", "content": "", "reasoning_content": null,
+                        "reasoning_details": null, "tool_calls": [{"index": 0, "id": "call_1",
+                            "type": "function", "function": {
+                                "name": "esun__get_inventories", "arguments": arguments}}]}}],
+                "usage": {"prompt_tokens": 23888, "completion_tokens": 28, "total_tokens": 23916,
+                    "cached_tokens": 22272, "prompt_tokens_details": {"cached_tokens": 22272},
+                    "completion_tokens_details": {"reasoning_tokens": 1}, "cost": 0}})
+        };
+        let response = answer(Api::Openai, reply("{}")).await;
+        let call = response.tool_calls().next().expect("a tool call");
+        assert_eq!(call.function.name, "esun__get_inventories");
+        assert!(call.function.invalid_arguments.is_none());
+        assert_eq!(response.usage.cached_input_tokens, Some(22272));
+
+        let cut = answer(Api::Openai, reply(r#"{"path": "/tm"#)).await;
+        let call = cut.tool_calls().next().expect("a tool call");
+        assert!(
+            call.function.invalid_arguments.is_some(),
+            "a cut-off call is marked, so it is refused instead of run"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_stored_by_rig_042_still_loads() {
+        let db = Db::open_with_rig_042_history().unwrap();
+        let id = db.conversation("old").await.unwrap().id;
+        let messages: Vec<Message> = db
+            .messages(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| serde_json::from_value(row.content).expect("a readable message"))
+            .collect();
+        let [
+            Message::User { .. },
+            Message::Assistant(calling),
+            Message::User { content: results },
+            Message::Assistant(reply),
+        ] = &messages[..]
+        else {
+            panic!("the reasoning-only reply is gone, the rest kept: {messages:?}");
+        };
+        let calls: Vec<&ToolCall> = calling.tool_calls().collect();
+        assert_eq!(calling.text(), "Looking");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.arguments["path"], "/tmp/a");
+        let answered: Vec<_> = results
+            .iter()
+            .filter_map(UserContent::as_tool_result)
+            .map(|result| &result.call)
+            .collect();
+        assert_eq!(answered, [&calls[0].id, &calls[1].id]);
+        assert_eq!(reply.text(), "Done");
     }
 
     #[tokio::test]
@@ -1847,19 +1872,23 @@ mod tests {
         .unwrap();
         config.api = Api::Responses;
         let model = Model::new(&config, "test").unwrap();
+        // Rig replays provider items only to the provider and model that made them.
+        let origin =
+            rig_core::message::Origin::new("openai.responses", "opencode-go", &config.model);
         let history = [
             Message::user("hi"),
-            Message::Assistant {
-                id: None,
-                content: vec![
-                    // Real reasoning carries its `rs_` id; rig replays only reasoning that does.
-                    AssistantContent::Reasoning(
-                        rig_core::message::Reasoning::encrypted("old-account-blob")
-                            .with_id("rs_1".to_owned()),
-                    ),
-                    AssistantContent::text("hello"),
-                ],
-            },
+            Message::Assistant(
+                rig_core::message::AssistantMessage::new(vec![
+                    AssistantContent::reasoning("").with_native(serde_json::json!({
+                        "type": "reasoning", "id": "rs_1", "summary": [],
+                        "encrypted_content": "old-account-blob"})),
+                    AssistantContent::text("hello").with_native(serde_json::json!({
+                        "type": "message", "id": "msg_1", "role": "assistant",
+                        "status": "completed", "content": [
+                            {"type": "output_text", "text": "hello", "annotations": []}]})),
+                ])
+                .with_origin(origin),
+            ),
             Message::user("again"),
         ];
         let response = model
@@ -1882,11 +1911,9 @@ mod tests {
         use rig_core::ProviderResponseError;
         use rig_core::http_client::Error as HttpError;
         let in_stream = |body: &str| {
-            CompletionError::ProviderResponse(ProviderResponseError::without_status(body))
+            ProviderError::ProviderResponse(ProviderResponseError::without_status(body))
         };
-        let http = |status, body: &str| {
-            CompletionError::HttpError(HttpError::InvalidStatusCodeWithMessage(status, body.into()))
-        };
+        let http = |status, body: &str| ProviderError::from_http_response(status, body);
         assert!(busy(&in_stream(
             r#"{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}"#
         )));
@@ -1903,11 +1930,9 @@ mod tests {
             r#"{"error":{"message":"invalid model"}}"#
         )));
         let timed_out = std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out");
-        assert!(busy(&CompletionError::HttpError(HttpError::Instance(
-            Box::new(timed_out)
-        ))));
-        assert!(busy(&CompletionError::ResponseError("cut off".into())));
-        assert!(!busy(&CompletionError::ProviderError(
+        assert!(busy(&HttpError::transient(timed_out).into()));
+        assert!(busy(&ProviderError::Response("cut off".into())));
+        assert!(!busy(&ProviderError::Provider(
             "Unsupported message".into()
         )));
     }

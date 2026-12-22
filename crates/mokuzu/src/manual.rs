@@ -11,25 +11,21 @@ const DOCS: [&str; 2] = [
 ];
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "manual".to_owned(),
-        description: "Search your own user manual (mokuzu's README and tool docs): features, every built-in tool, cron jobs, \
-                      webhooks, memory, skills, approval, Discord and voice setup, configuration, \
-                      install. Call it before explaining how you or one of your features work, or \
-                      how to set something up; never describe yourself from guesswork. Returns \
-                      the sections matching the most words of `query`, or the list of sections."
-            .to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "English keywords separated by spaces, e.g. `cron schedule`; the manual is in English.",
-                },
+    crate::agent::define_tool("manual", "Search your own user manual (mokuzu's README and tool docs): features, every built-in tool, cron jobs, \
+                  webhooks, memory, skills, approval, Discord and voice setup, configuration, \
+                  install. Call it before explaining how you or one of your features work, or \
+                  how to set something up; never describe yourself from guesswork. Returns \
+                  the sections matching the most words of `query`, or the list of sections."
+        .to_owned(), json!({
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "English keywords separated by spaces, e.g. `cron schedule`; the manual is in English.",
             },
-            "required": ["query"],
-        }),
-    }
+        },
+        "required": ["query"],
+    }))
 }
 
 pub fn search(args: &Value) -> String {

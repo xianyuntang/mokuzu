@@ -188,16 +188,16 @@ than relying on snippets. Reply with a report under 200 words: the findings, the
 each claim, and what you could not find or verify. Never fabricate.";
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "cast_crabs".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "cast_crabs",
+        format!(
             "Dispatch a wave of up to {MAX_AGENTS} subagents that work in parallel, each searching \
-             the web, reading pages or local files, and calling MCP tools that need no approval \
-             for its own task, and return their reports. They cannot spawn subagents or see \
-             images, so work that needs a browser, such as a signed-in site or one that blocks \
-             plain fetches, you do yourself."
+         the web, reading pages or local files, and calling MCP tools that need no approval \
+         for its own task, and return their reports. They cannot spawn subagents or see \
+         images, so work that needs a browser, such as a signed-in site or one that blocks \
+         plain fetches, you do yourself."
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "agents": {
@@ -215,7 +215,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["agents"],
         }),
-    }
+    )
 }
 
 /// What a subagent may use: the web, local files, and MCP servers that need no approval.
@@ -383,10 +383,7 @@ async fn work(
                 _ => {}
             }
         }
-        messages.push(Message::Assistant {
-            id: response.message_id.clone(),
-            content: response.choice,
-        });
+        messages.extend(response.message());
         if calls.is_empty() {
             return last;
         }
@@ -394,9 +391,10 @@ async fn work(
         // Images can't go inside a tool result on every provider, so they follow the results.
         let mut images = Vec::new();
         for call in &calls {
-            let args = &call.function.arguments;
+            let args = &call.function.arguments_value();
             step(describe(&call.function.name, args));
             let output = match call.function.name.as_str() {
+                _ if call.function.invalid_arguments.is_some() => agent::BAD_ARGUMENTS.to_owned(),
                 "web_search" => tools.search.run(args).await,
                 "fetch_url" => {
                     let (output, pages) = tools.fetcher.run(args).await;
@@ -418,11 +416,8 @@ async fn work(
                     },
                 },
             };
-            results.push(UserContent::tool_result_for(
-                call.id.clone(),
-                call.provider.clone(),
-                call.function.name.clone(),
-                vec![ToolResultContent::text(output)],
+            results.push(UserContent::ToolResult(
+                call.result(vec![ToolResultContent::text(output)]),
             ));
         }
         results.extend(images);
@@ -438,17 +433,16 @@ async fn work(
 
 fn agent_request(tools: Tools<'_>, system: &str, messages: &[Message]) -> CompletionRequest {
     let mut request = agent::request(tools.config, system, messages, &[]);
-    request.tools = vec![
-        search::tool(),
-        fetch::tool(),
-        files::read_tool(),
-        files::list_tool(),
-        document::view_tool(),
-    ];
+    request.tools.clear();
     request
-        .tools
-        .extend(tools.mcp.unapproved_tools().iter().cloned());
-    request
+        .tools([
+            search::tool(),
+            fetch::tool(),
+            files::read_tool(),
+            files::list_tool(),
+            document::view_tool(),
+        ])
+        .tools(tools.mcp.unapproved_tools().iter().cloned())
 }
 
 /// What a tool call is doing, in a few words for the board.

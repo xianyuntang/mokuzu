@@ -43,38 +43,34 @@ instead of guessing. Snippets are short excerpts; when you need a page's details
 look thin, read the most promising results with fetch_url. Name the URLs your answer relies on.";
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "web_search".to_owned(),
-        description: "Search the web for current information. Returns titles, URLs, and snippets. \
-                      Operators like site:example.com and \"exact phrase\" usually work. \
-                      Rephrase rather than repeat a query; the same search again returns the earlier results."
-            .to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "What to search for."},
-                "time_range": {
-                    "type": "string",
-                    "enum": ["day", "week", "month", "year"],
-                    "description": "Only results from this recent period; omit for any time.",
-                },
-                "category": {
-                    "type": "string",
-                    "enum": ["general", "news"],
-                    "description": "news searches news sites; default general.",
-                },
-                "after": {
-                    "type": "string",
-                    "description": "Only results published on or after this date, YYYY-MM-DD. Approximate; overrides time_range.",
-                },
-                "before": {
-                    "type": "string",
-                    "description": "Only results published before this date, YYYY-MM-DD. Approximate; overrides time_range.",
-                },
+    crate::agent::define_tool("web_search", "Search the web for current information. Returns titles, URLs, and snippets. \
+                  Operators like site:example.com and \"exact phrase\" usually work. \
+                  Rephrase rather than repeat a query; the same search again returns the earlier results."
+        .to_owned(), json!({
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "What to search for."},
+            "time_range": {
+                "type": "string",
+                "enum": ["day", "week", "month", "year"],
+                "description": "Only results from this recent period; omit for any time.",
             },
-            "required": ["query"],
-        }),
-    }
+            "category": {
+                "type": "string",
+                "enum": ["general", "news"],
+                "description": "news searches news sites; default general.",
+            },
+            "after": {
+                "type": "string",
+                "description": "Only results published on or after this date, YYYY-MM-DD. Approximate; overrides time_range.",
+            },
+            "before": {
+                "type": "string",
+                "description": "Only results published before this date, YYYY-MM-DD. Approximate; overrides time_range.",
+            },
+        },
+        "required": ["query"],
+    }))
 }
 
 #[derive(Debug)]

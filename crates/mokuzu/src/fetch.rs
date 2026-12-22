@@ -29,16 +29,16 @@ const WIDTH: usize = 100;
 type Fetched = (String, String, Option<(String, Vec<Image>)>);
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "fetch_url".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "fetch_url",
+        format!(
             "Read a public web page (http or https) as plain text, e.g. a search result, docs page, or \
-             article. Returns up to {MAX_CHARS} characters; for longer pages, call again with the \
-             `offset` it gives you. When it fails (e.g. HTTP 403), comes back empty or nearly so, asks \
-             for JavaScript, or needs a sign-in, open the page with a browser tool if you have one, \
-             instead of giving up. Private and local network addresses are refused."
+         article. Returns up to {MAX_CHARS} characters; for longer pages, call again with the \
+         `offset` it gives you. When it fails (e.g. HTTP 403), comes back empty or nearly so, asks \
+         for JavaScript, or needs a sign-in, open the page with a browser tool if you have one, \
+         instead of giving up. Private and local network addresses are refused."
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "The page to read."},
@@ -49,7 +49,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["url"],
         }),
-    }
+    )
 }
 
 #[derive(Debug)]

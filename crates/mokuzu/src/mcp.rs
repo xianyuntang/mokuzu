@@ -150,13 +150,13 @@ impl Mcp {
         messages
             .iter()
             .filter_map(|message| match message {
-                Message::Assistant { content, .. } => Some(content),
+                Message::Assistant(turn) => Some(&turn.content),
                 _ => None,
             })
             .flatten()
             .filter_map(|content| match content {
                 AssistantContent::ToolCall(call) if call.function.name == USE_SERVER => {
-                    call.function.arguments["server"].as_str()
+                    call.function.arguments.get("server")?.as_str()
                 }
                 _ => None,
             })
@@ -550,28 +550,27 @@ fn opener(servers: &[(&str, &str)]) -> ToolDefinition {
         description.push_str(&format!("\n- {name}: {when}"));
     }
     let names: Vec<&str> = servers.iter().map(|(name, _)| *name).collect();
-    ToolDefinition {
-        name: USE_SERVER.to_owned(),
+    crate::agent::define_tool(
+        USE_SERVER,
         description,
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {"server": {"type": "string", "enum": names}},
             "required": ["server"],
         }),
-    }
+    )
 }
 
 fn definition(exposed: &str, tool: &Tool) -> ToolDefinition {
-    ToolDefinition {
-        name: exposed.to_owned(),
-        description: tool
-            .description
+    crate::agent::define_tool(
+        exposed,
+        tool.description
             .as_deref()
             .or(tool.title.as_deref())
             .unwrap_or_default()
             .to_owned(),
-        parameters: Value::Object((*tool.input_schema).clone()),
-    }
+        Value::Object((*tool.input_schema).clone()),
+    )
 }
 
 /// Text of one result block; other kinds are named, since only text and images (see `image`) go
@@ -702,11 +701,7 @@ mod tests {
 
     #[test]
     fn on_demand_tools_stay_back_until_the_server_is_opened() {
-        let tool = |name: &str| ToolDefinition {
-            name: name.to_owned(),
-            description: String::new(),
-            parameters: json!({}),
-        };
+        let tool = |name: &str| crate::agent::define_tool(name, String::new(), json!({}));
         let mcp = Mcp {
             definitions: vec![tool("fs__read")],
             on_demand: BTreeMap::from([("chrome".to_owned(), vec![tool("chrome__click")])]),
@@ -714,7 +709,7 @@ mod tests {
             ..Mcp::default()
         };
         let names = |opened: &BTreeSet<String>| -> Vec<String> {
-            mcp.tools(opened).map(|t| t.name.clone()).collect()
+            mcp.tools(opened).map(|t| t.name.to_string()).collect()
         };
         let mut opened = mcp.opened(&[Message::user("hi")]);
         assert_eq!(names(&opened), ["fs__read", USE_SERVER]);
@@ -731,14 +726,11 @@ mod tests {
         let again = mcp.open(&json!({"server": "chrome"}), &mut opened);
         assert!(again.1.is_empty(), "its tools are added once");
         // A later turn finds the server open from the call in the history.
-        let history = [Message::Assistant {
-            id: None,
-            content: vec![AssistantContent::tool_call(
-                "1",
-                USE_SERVER,
-                json!({"server": "chrome"}),
-            )],
-        }];
+        let history = [Message::from(AssistantContent::tool_call(
+            "1",
+            USE_SERVER.try_into().unwrap(),
+            json!({"server": "chrome"}),
+        ))];
         assert_eq!(mcp.opened(&history), opened);
     }
 

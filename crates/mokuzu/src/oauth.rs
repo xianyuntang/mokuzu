@@ -12,19 +12,32 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use reqwest::header::{HeaderMap, HeaderValue};
-use rig_core::client::CompletionClient;
-use rig_core::completion::{
-    CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
-};
-use rig_core::providers::{chatgpt, copilot, openai};
+use rig_core::ProviderError;
+use rig_core::completion::{CompletionRequest, CompletionResponse};
+use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, FileTokenStore};
+use rig_core::providers::openai::wire::CallerIdentity;
+use rig_core::providers::openai::{OpenAIConfig, Route};
+use rig_core::providers::{chatgpt, copilot, xai};
+use rig_reqwest::ReqwestClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Api, Config, Provider};
 
+#[derive(Clone)]
 enum Client {
-    Copilot(copilot::Client),
-    Chatgpt(chatgpt::Client),
+    Copilot(copilot::auth::Authenticator),
+    Chatgpt(chatgpt::auth::Authenticator),
+}
+
+impl Client {
+    /// The current credential, renewed when it ran out; signs in first if that is allowed.
+    async fn credential(&self, http: &ReqwestClient) -> Result<AuthContext, AuthError> {
+        match self {
+            Self::Copilot(auth) => auth.auth_context(http).await,
+            Self::Chatgpt(auth) => auth.auth_context(http).await,
+        }
+    }
 }
 
 // Clones share Rig's authentication mutex. Reviewers, conversation titles, and swarm
@@ -39,40 +52,60 @@ struct CachedClient {
 type Clients = BTreeMap<(PathBuf, Provider), CachedClient>;
 static CLIENTS: OnceLock<Mutex<Clients>> = OnceLock::new();
 
-pub(crate) enum Model {
-    Copilot {
-        model: <copilot::Client as CompletionClient>::CompletionModel,
-        name: String,
+/// Whose sign-in a request is sent with.
+enum Account {
+    Subscription {
+        client: Client,
+        api: Api,
     },
-    Chatgpt(<chatgpt::Client as CompletionClient>::CompletionModel),
-    /// Grok over xAI's Responses API; the client is built per request with the current token.
-    Xai {
-        xai: Arc<Xai>,
-        http: reqwest::Client,
-        /// `x-grok-conv-id`, which routes a conversation to the server holding its prompt cache.
-        headers: HeaderMap,
-        name: String,
-    },
+    /// Grok over xAI's Responses API.
+    Xai(Arc<Xai>),
+}
+
+/// A subscription's model; each request is sent with the sign-in's current token.
+pub(crate) struct Model {
+    account: Account,
+    http: ReqwestClient,
+    name: String,
+    /// Names the conversation; ChatGPT routes its prompt cache by it.
+    session: String,
 }
 
 impl Model {
     /// `session` names the conversation, for providers that route by it to keep their cache.
     pub fn new(config: &Config, session: &str) -> Result<Self> {
+        let mut headers = HeaderMap::new();
         if config.provider == Provider::Xai {
-            return Ok(Self::Xai {
-                xai: Xai::shared(&config.path)?,
-                http: reqwest::Client::builder()
-                    .user_agent(concat!("mokuzu/", env!("CARGO_PKG_VERSION")))
-                    .timeout(crate::agent::MODEL_TIMEOUT)
-                    .build()
-                    .context("failed to build HTTP client")?,
-                headers: HeaderMap::from_iter([(
-                    reqwest::header::HeaderName::from_static("x-grok-conv-id"),
-                    HeaderValue::from_str(session).context("invalid session id")?,
-                )]),
-                name: config.model.clone(),
-            });
+            // Routes a conversation to the server holding its prompt cache.
+            headers.insert(
+                "x-grok-conv-id",
+                HeaderValue::from_str(session).context("invalid session id")?,
+            );
         }
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("mokuzu/", env!("CARGO_PKG_VERSION")))
+            .timeout(crate::agent::MODEL_TIMEOUT)
+            .default_headers(headers)
+            .build()
+            .context("failed to build HTTP client")?;
+        let account = if config.provider == Provider::Xai {
+            Account::Xai(Xai::shared(&config.path)?)
+        } else {
+            Account::Subscription {
+                client: Self::shared_client(config)?,
+                api: config.api,
+            }
+        };
+        Ok(Self {
+            account,
+            http: http.into(),
+            name: config.model.clone(),
+            session: session.to_owned(),
+        })
+    }
+
+    /// The process's one client for `config`'s sign-in.
+    fn shared_client(config: &Config) -> Result<Client> {
         let dir = credentials_dir(&config.path, config.provider)?;
         let mut clients = CLIENTS
             .get_or_init(Mutex::default)
@@ -85,68 +118,68 @@ impl Model {
                 client: client(config.provider, &dir, false)?,
             }),
         };
-        Ok(match &cached.client {
-            Client::Copilot(client) => copilot_model(client, &config.model, config.api),
-            Client::Chatgpt(client) => Self::Chatgpt(client.completion_model(&config.model)),
-        })
+        Ok(cached.client.clone())
     }
 
     pub async fn complete(
         &self,
         mut request: CompletionRequest,
-    ) -> Result<CompletionResponse, CompletionError> {
-        // Responses backends cannot replay another provider's assistant-message ID.
-        for message in &mut request.chat_history {
-            if let rig_core::message::Message::Assistant { id, .. } = message
-                && id.as_deref().is_some_and(|id| !id.starts_with("msg"))
-            {
-                *id = None;
-            }
-        }
-        match self {
-            Self::Copilot { model, name } => {
-                request.model = Some(name.clone());
-                model.completion(request).await
-            }
-            Self::Chatgpt(model) => model.completion(request).await,
-            Self::Xai {
-                xai,
-                http,
-                headers,
-                name,
-            } => {
-                let token = xai
-                    .token()
+    ) -> Result<CompletionResponse, ProviderError> {
+        let config = match &self.account {
+            Account::Subscription { client, api } => {
+                let credential = client
+                    .credential(&self.http)
                     .await
-                    .map_err(|err| CompletionError::RequestError(err.into()))?;
-                openai::Client::builder()
-                    .api_key(token)
-                    .base_url(Provider::Xai.default_base_url())
-                    .http_client(http.clone())
-                    .http_headers(headers.clone())
-                    .build()
-                    .map_err(|err| CompletionError::RequestError(err.into()))?
-                    .completion_model(name)
-                    .completion(request)
-                    .await
+                    .map_err(|err| match err {
+                        // A dropped connection or a 503 while renewing is worth a resend.
+                        AuthError::Http(err) | AuthError::Reply { source: err, .. } => err.into(),
+                        err => ProviderError::request(err),
+                    })?;
+                match client {
+                    Client::Copilot(_) => copilot_config(credential, *api),
+                    Client::Chatgpt(_) => {
+                        request.options.cache_key = Some(self.session.clone());
+                        chatgpt_config(credential)
+                    }
+                }
             }
-        }
+            Account::Xai(xai) => {
+                let token = xai.token().await.map_err(ProviderError::request)?;
+                OpenAIConfig::with_key(&xai::DIALECT, token)
+            }
+        };
+        config
+            .connect(self.http.clone())
+            .completion(&self.name)
+            .call(request)
+            .await
     }
 }
 
-fn copilot_model(client: &copilot::Client, name: &str, api: Api) -> Model {
-    // Rig 0.42 chooses Copilot's transport from the configured model before applying
-    // the public per-request model override. Its Responses route only recognizes
-    // Codex names. Select that transport, then send the actual model via request.model;
-    // the routing selector is never sent to the service. This also supports GPT-6.
-    let route = if api == Api::Responses {
-        copilot::GPT_5_3_CODEX
-    } else {
-        name
+fn copilot_config(credential: AuthContext, api: Api) -> OpenAIConfig {
+    // Rig picks the route from its own model list; `model.api` decides here.
+    let route = match api {
+        Api::Responses => Route::Responses,
+        _ => Route::Chat,
     };
-    Model::Copilot {
-        model: client.completion_model(route),
-        name: name.to_owned(),
+    let config = OpenAIConfig::with_key(&copilot::DIALECT, credential.api_key).with_route(route);
+    match credential.api_base {
+        Some(base) => config.with_base_url(base),
+        None => config,
+    }
+}
+
+fn chatgpt_config(credential: AuthContext) -> OpenAIConfig {
+    let mut config = OpenAIConfig::with_key(&chatgpt::DIALECT, credential.api_key);
+    config.account_id = credential.account_id;
+    config.instructions = None;
+    config.identity = Some(CallerIdentity {
+        originator: "mokuzu".to_owned(),
+        user_agent: concat!("mokuzu/", env!("CARGO_PKG_VERSION")).to_owned(),
+    });
+    match credential.api_base {
+        Some(base) => config.with_base_url(base),
+        None => config,
     }
 }
 
@@ -181,69 +214,83 @@ fn client_with_prompt(
     interactive: bool,
     on_prompt: impl Fn(String, String) + Send + Sync + 'static,
 ) -> Result<Client> {
+    adopt_old_sign_in(provider, dir).context("failed to carry over the saved sign-in")?;
+    // The store reads only regular files and keeps them 0600.
+    let store = FileTokenStore::new(dir);
+    let prompt =
+        DeviceCodeHandler::new(move |prompt| on_prompt(prompt.verification_uri, prompt.user_code));
     Ok(match provider {
-        Provider::GithubCopilot => Client::Copilot(
-            copilot::Client::builder()
-                .oauth()
-                .base_url(provider.default_base_url())
-                .token_dir(dir)
-                .allow_device_flow(interactive)
-                .on_device_code(move |prompt| on_prompt(prompt.verification_uri, prompt.user_code))
-                .build()
-                .context("failed to build GitHub Copilot OAuth client")?,
-        ),
-        Provider::Chatgpt => Client::Chatgpt(
-            chatgpt::Client::builder()
-                .oauth()
-                .base_url(provider.default_base_url())
-                .token_dir(dir)
-                .originator("mokuzu")
-                .default_instructions("")
-                .user_agent(concat!("mokuzu/", env!("CARGO_PKG_VERSION")))
-                .allow_device_flow(interactive)
-                .on_device_code(move |prompt| on_prompt(prompt.verification_uri, prompt.user_code))
-                .build()
-                .context("failed to build ChatGPT OAuth client")?,
-        ),
+        Provider::GithubCopilot => Client::Copilot(copilot::auth::Authenticator::new(
+            copilot::auth::AuthSource::OAuth,
+            store,
+            prompt,
+            interactive,
+        )),
+        Provider::Chatgpt => Client::Chatgpt(chatgpt::auth::Authenticator::new(
+            chatgpt::auth::AuthSource::OAuth,
+            store,
+            prompt,
+            interactive,
+        )),
         _ => bail!("{} does not use OAuth", provider.section()),
     })
 }
 
+/// Moves a sign-in saved by mokuzu 0.6.41 or older to the file rig keeps it in now. Call it with
+/// the lease held, so a running older process doesn't lose its files.
+fn adopt_old_sign_in(provider: Provider, dir: &Path) -> Result<()> {
+    match provider {
+        Provider::Chatgpt => {
+            let (old, new) = (dir.join("auth.json"), dir.join("chatgpt.json"));
+            if old.exists() && !new.exists() {
+                fs::rename(old, new)?;
+            }
+        }
+        Provider::GithubCopilot => {
+            let (old, new) = (dir.join("access-token"), dir.join("copilot.json"));
+            if old.exists() && !new.exists() {
+                let token = fs::read_to_string(&old)?;
+                if !token.trim().is_empty() {
+                    // Rig trades the GitHub token for a fresh Copilot key on the next request.
+                    let record = serde_json::json!({"github_token": token.trim()});
+                    save_private(&new, &serde_json::to_vec(&record)?)?;
+                }
+            }
+            for name in ["access-token", "api-key.json"] {
+                match fs::remove_file(dir.join(name)) {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(err.into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Writes `path` whole and owner-only, so a crash mid-write never loses a credential.
+fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension("json.tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
 /// Keep credentials beside the chosen config, never in Rig's shared default cache.
-/// Rig overwrites these files during renewal, so precreate them with mode 0600.
 fn credentials_dir(config: &Path, provider: Provider) -> Result<PathBuf> {
     if !provider.uses_oauth() {
         bail!("{} does not use OAuth", provider.section());
     }
-    let dir = private_dir(config, provider.section())?;
-    let files: &[(&str, &[u8])] = match provider {
-        Provider::GithubCopilot => &[("access-token", b""), ("api-key.json", b"{}")],
-        Provider::Chatgpt => &[("auth.json", b"{}")],
-        _ => unreachable!(),
-    };
-    for (name, initial) in files {
-        let path = dir.join(name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => file.write_all(initial)?,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let metadata = fs::symlink_metadata(&path)?;
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    bail!(
-                        "OAuth credential file must be a regular file: {}",
-                        path.display()
-                    );
-                }
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(fs::canonicalize(dir)?)
+    Ok(fs::canonicalize(private_dir(config, provider.section())?)?)
 }
 
 /// `oauth/<section>` beside the config, created owner-only.
@@ -313,17 +360,7 @@ impl XaiTokens {
 
     /// Replaces `path` whole, so a crash mid-write never loses the rotated refresh token.
     fn save(&self, path: &Path) -> Result<()> {
-        let temp = path.with_extension("json.tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        Ok(())
+        save_private(path, &serde_json::to_vec(self)?)
     }
 }
 
@@ -553,7 +590,14 @@ pub fn sign_out(config: &Path, section: &str) -> Result<()> {
     let dir = private_dir(config, section)?;
     let _lease = lease(&dir)?;
     // Every provider's token files; each directory holds only its own.
-    for name in ["access-token", "api-key.json", "auth.json"] {
+    for name in [
+        "chatgpt.json",
+        "copilot.json",
+        "auth.json",
+        // Copilot's before 0.6.42.
+        "access-token",
+        "api-key.json",
+    ] {
         match fs::remove_file(dir.join(name)) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
             _ => {}
@@ -572,22 +616,21 @@ pub async fn login_with_prompt(
     }
     let dir = credentials_dir(config, provider)?;
     let _lease = lease(&dir)?;
-    match client_with_prompt(provider, &dir, true, on_prompt)? {
-        Client::Copilot(client) => client
-            .authorize()
-            .await
-            .context("GitHub Copilot login failed")?,
-        Client::Chatgpt(client) => client.authorize().await.context(
-            "ChatGPT login failed; enable device code authorization in ChatGPT settings if needed",
-        )?,
-    }
+    let client = client_with_prompt(provider, &dir, true, on_prompt)?;
+    let http = ReqwestClient::from(reqwest::Client::new());
+    client.credential(&http).await.context(match client {
+        Client::Copilot(_) => "GitHub Copilot login failed",
+        Client::Chatgpt(_) => {
+            "ChatGPT login failed; enable device code authorization in ChatGPT settings if needed"
+        }
+    })?;
     Ok(())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use rig_core::message::{AssistantContent, Message};
+    use rig_core::message::{AssistantContent, AssistantMessage, Message, Origin};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -607,24 +650,61 @@ pub(crate) mod tests {
     fn sign_out_waits_for_the_holder_then_forgets_the_tokens() {
         let config = config_path();
         let dir = credentials_dir(&config, Provider::Chatgpt).unwrap();
-        fs::write(dir.join("auth.json"), b"{\"tokens\":1}").unwrap();
+        fs::write(dir.join("chatgpt.json"), b"{\"tokens\":1}").unwrap();
         let holder = lease(&dir).unwrap();
         assert!(in_use(&config, "chatgpt").unwrap());
         assert!(sign_out(&config, "chatgpt").is_err());
         assert!(
-            dir.join("auth.json").exists(),
+            dir.join("chatgpt.json").exists(),
             "a held sign-in must survive"
         );
         drop(holder);
         assert!(!in_use(&config, "chatgpt").unwrap());
         sign_out(&config, "chatgpt").unwrap();
-        assert!(!dir.join("auth.json").exists());
+        assert!(!dir.join("chatgpt.json").exists());
         sign_out(&config, "chatgpt").unwrap();
         fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 
+    /// Sign-ins saved through rig 0.42 keep working without a new login.
+    #[tokio::test]
+    async fn sign_ins_saved_by_older_versions_are_carried_over() {
+        crate::install_tls_provider();
+        let http = ReqwestClient::from(reqwest::Client::new());
+        let config = config_path();
+        let chatgpt = credentials_dir(&config, Provider::Chatgpt).unwrap();
+        let saved = json!({"access_token": "saved-access", "refresh_token": "r", "id_token": null,
+            "expires_at": chrono::Utc::now().timestamp() + 3600, "account_id": "acct"});
+        fs::write(chatgpt.join("auth.json"), saved.to_string()).unwrap();
+        for _ in 0..2 {
+            let credential = client(Provider::Chatgpt, &chatgpt, false)
+                .unwrap()
+                .credential(&http)
+                .await
+                .unwrap();
+            assert_eq!(credential.api_key.expose(), "saved-access");
+            assert_eq!(credential.account_id.as_deref(), Some("acct"));
+        }
+
+        let copilot = credentials_dir(&config, Provider::GithubCopilot).unwrap();
+        fs::write(copilot.join("access-token"), "gho_saved\n").unwrap();
+        fs::write(copilot.join("api-key.json"), "{}").unwrap();
+        for _ in 0..2 {
+            client(Provider::GithubCopilot, &copilot, false).unwrap();
+        }
+        let path = copilot.join("copilot.json");
+        let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(record["github_token"], "gho_saved");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!copilot.join("access-token").exists());
+        fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
     #[test]
-    fn credentials_are_private_and_isolated_and_existing_tokens_survive() {
+    fn credential_directories_are_private_and_isolated() {
         let config = config_path();
         let copilot = credentials_dir(&config, Provider::GithubCopilot).unwrap();
         let chatgpt = credentials_dir(&config, Provider::Chatgpt).unwrap();
@@ -633,28 +713,6 @@ pub(crate) mod tests {
             fs::metadata(&copilot).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        let token = chatgpt.join("auth.json");
-        fs::write(&token, "saved credentials").unwrap();
-        fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
-        credentials_dir(&config, Provider::Chatgpt).unwrap();
-        assert_eq!(fs::read_to_string(&token).unwrap(), "saved credentials");
-        assert_eq!(
-            fs::metadata(token).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        fs::remove_dir_all(config.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn credential_symlinks_are_rejected() {
-        let config = config_path();
-        let dir = credentials_dir(&config, Provider::Chatgpt).unwrap();
-        let target = dir.join("outside");
-        fs::write(&target, "private").unwrap();
-        fs::remove_file(dir.join("auth.json")).unwrap();
-        std::os::unix::fs::symlink(&target, dir.join("auth.json")).unwrap();
-        assert!(credentials_dir(&config, Provider::Chatgpt).is_err());
-        assert_eq!(fs::read_to_string(target).unwrap(), "private");
         fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 
@@ -730,10 +788,11 @@ pub(crate) mod tests {
             let config = config_path();
             let dir = credentials_dir(&config, provider).unwrap();
             let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                match client(provider, &dir, false).unwrap() {
-                    Client::Copilot(client) => client.authorize().await.is_err(),
-                    Client::Chatgpt(client) => client.authorize().await.is_err(),
-                }
+                client(provider, &dir, false)
+                    .unwrap()
+                    .credential(&ReqwestClient::from(reqwest::Client::new()))
+                    .await
+                    .is_err()
             })
             .await
             .expect("a service must not wait for an interactive login");
@@ -827,34 +886,21 @@ pub(crate) mod tests {
                 }).to_string()
             };
             let (url, server) = reply_server(response, chatgpt).await;
-            let model = if chatgpt {
-                Model::Chatgpt(
-                    chatgpt::Client::builder()
-                        .api_key(chatgpt::ChatGPTAuth::AccessToken {
-                            access_token: "test-token".to_owned(),
-                            account_id: None,
-                        })
-                        .base_url(&url)
-                        .default_instructions("")
-                        .build()
-                        .unwrap()
-                        .completion_model(name),
-                )
-            } else {
-                copilot_model(
-                    &copilot::Client::builder()
-                        .api_key("test-token")
-                        .base_url(&url)
-                        .build()
-                        .unwrap(),
-                    name,
-                    if responses {
-                        Api::Responses
-                    } else {
-                        Api::Openai
-                    },
-                )
+            let credential = AuthContext {
+                api_key: "test-token".into(),
+                account_id: chatgpt.then(|| "acct".to_owned()),
+                api_base: Some(url),
             };
+            let provider = if chatgpt {
+                chatgpt_config(credential)
+            } else if responses {
+                copilot_config(credential, Api::Responses)
+            } else {
+                copilot_config(credential, Api::Openai)
+            };
+            let model = provider
+                .connect(ReqwestClient::from(reqwest::Client::new()))
+                .completion(name);
             let mut config = Config::parse("[opencode-go]\napi_key = \"unused\"\n").unwrap();
             config.effort = crate::config::Effort::Max;
             config.api = if responses {
@@ -862,24 +908,34 @@ pub(crate) mod tests {
             } else {
                 Api::Openai
             };
-            let mut previous = Message::assistant("Earlier answer");
-            if let Message::Assistant { id, .. } = &mut previous {
-                *id = Some("foreign-message-id".to_owned());
-            }
-            let request = crate::agent::request(
+            let previous = Message::Assistant(
+                AssistantMessage::new(vec![
+                    AssistantContent::text("Earlier answer")
+                        .with_native(json!({"type": "message", "id": "foreign-message-id"})),
+                ])
+                .with_origin(Origin::new(
+                    "anthropic.messages",
+                    "anthropic",
+                    "claude",
+                )),
+            );
+            let mut request = crate::agent::request(
                 &config,
                 "Mokuzu owns tools",
                 &[previous, Message::user("Read the note")],
                 &[],
             );
             let tool_count = request.tools.len();
+            if chatgpt {
+                request.options.cache_key = Some("conversation".to_owned());
+            }
             let response =
-                tokio::time::timeout(std::time::Duration::from_secs(5), model.complete(request))
+                tokio::time::timeout(std::time::Duration::from_secs(5), model.call(request))
                     .await
                     .unwrap()
                     .unwrap();
             assert_eq!(
-                response.provider,
+                response.provider(),
                 if chatgpt { "chatgpt" } else { "copilot" }
             );
             assert!(response.choice.iter().any(|content| matches!(content,
@@ -903,6 +959,9 @@ pub(crate) mod tests {
                 assert_eq!(body["reasoning_effort"], "high", "capped: {body}");
             }
             if chatgpt {
+                assert!(headers.contains("session-id: conversation"), "{headers}");
+                assert!(headers.contains("originator: mokuzu"), "{headers}");
+                assert!(headers.contains("chatgpt-account-id: acct"), "{headers}");
                 assert_eq!(body["stream"], true);
                 assert_eq!(body["store"], false);
                 assert_eq!(body["instructions"], "Mokuzu owns tools");

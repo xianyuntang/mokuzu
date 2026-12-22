@@ -195,18 +195,18 @@ const SETTLE: Duration = Duration::from_millis(700);
 
 /// The `desktop` tool: the model sees the virtual desktop and uses its mouse and keys.
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "desktop".to_owned(),
-        description: "See and use the virtual desktop the built-in browser draws on (the one \
-             /browser shows): take a screenshot, click, move the mouse, press keys, type. Every \
-             call returns a screenshot taken after it, attached after this message's tool \
-             results; x and y are in that screenshot's pixels. Prefer the browser__* tools for \
-             web pages; use this for what they can't reach or get wrong, such as a captcha, a \
-             canvas, a native dialog, or checking what is really on screen. Drag with down, \
-             move, up. Scroll by clicking button 4 (up), 5 (down), 6 (left), or 7 (right) with \
-             a count; double-click with count 2."
+    crate::agent::define_tool(
+        "desktop",
+        "See and use the virtual desktop the built-in browser draws on (the one \
+         /browser shows): take a screenshot, click, move the mouse, press keys, type. Every \
+         call returns a screenshot taken after it, attached after this message's tool \
+         results; x and y are in that screenshot's pixels. Prefer the browser__* tools for \
+         web pages; use this for what they can't reach or get wrong, such as a captcha, a \
+         canvas, a native dialog, or checking what is really on screen. Drag with down, \
+         move, up. Scroll by clicking button 4 (up), 5 (down), 6 (left), or 7 (right) with \
+         a count; double-click with count 2."
             .to_owned(),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "action": {
@@ -231,7 +231,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["action"],
         }),
-    }
+    )
 }
 
 /// Whether the `desktop` tool works here: a virtual desktop is up and ffmpeg can grab it.

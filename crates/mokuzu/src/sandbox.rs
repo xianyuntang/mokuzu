@@ -67,19 +67,19 @@ pub fn available() -> bool {
 }
 
 pub fn tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "run_code".to_owned(),
-        description: format!(
+    crate::agent::define_tool(
+        "run_code",
+        format!(
             "Run Python 3 or shell code in a sandbox: for calculations, data analysis, file \
-             conversion, and charts. The working directory is your workspace, the only place it \
-             can write; files it saves there can be sent with send_file. It has no network, so \
-             fetch data with your other tools and write it to the workspace first. Only packages \
-             installed on the system are importable; report a missing one instead of retrying. \
-             matplotlib draws to files (Agg). Runs time out after `timeout` seconds (default \
-             {DEFAULT_TIMEOUT_SECS}, at most {MAX_TIMEOUT_SECS}). Returns the exit code, stdout, \
-             and stderr."
+         conversion, and charts. The working directory is your workspace, the only place it \
+         can write; files it saves there can be sent with send_file. It has no network, so \
+         fetch data with your other tools and write it to the workspace first. Only packages \
+         installed on the system are importable; report a missing one instead of retrying. \
+         matplotlib draws to files (Agg). Runs time out after `timeout` seconds (default \
+         {DEFAULT_TIMEOUT_SECS}, at most {MAX_TIMEOUT_SECS}). Returns the exit code, stdout, \
+         and stderr."
         ),
-        parameters: json!({
+        json!({
             "type": "object",
             "properties": {
                 "language": {"type": "string", "enum": ["python", "shell"]},
@@ -88,7 +88,7 @@ pub fn tool() -> ToolDefinition {
             },
             "required": ["language", "code"],
         }),
-    }
+    )
 }
 
 /// Runs one `run_code` call; failures come back as text for the model.

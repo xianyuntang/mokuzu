@@ -1,3 +1,6 @@
+// Rig's own error types are this large, and an error is rare next to a model request.
+#![allow(clippy::result_large_err)]
+
 mod agent;
 mod browser;
 mod compact;

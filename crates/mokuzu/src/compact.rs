@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use rig_core::message::{
     AssistantContent, DocumentSourceKind, Message, ToolResult, ToolResultContent, UserContent,
 };
+use serde::Serialize;
 
 /// Instructions for the summarizing request.
 pub const SYSTEM: &str = "\
@@ -50,10 +51,24 @@ const IMAGE_TOKENS: usize = 1_500;
 /// with each image's data counted as `IMAGE_TOKENS` instead.
 // ponytail: heuristic; switch to the provider's reported usage if the estimate misfires.
 pub fn estimate_tokens(messages: &[Message]) -> usize {
+    fn len(value: &impl Serialize) -> usize {
+        serde_json::to_string(value).map_or(0, |s| s.chars().count())
+    }
     messages
         .iter()
         .map(|m| {
-            let chars = serde_json::to_string(m).map_or(0, |s| s.chars().count());
+            let chars = match m {
+                // A block is stored beside the provider item it came from; a request sends one.
+                Message::Assistant(turn) => turn
+                    .content
+                    .iter()
+                    .map(|part| match part.native_item() {
+                        Some(item) => len(item),
+                        None => len(&part.canonical()),
+                    })
+                    .sum(),
+                _ => len(m),
+            };
             let images: Vec<usize> = match m {
                 Message::User { content } => content
                     .iter()
@@ -102,9 +117,10 @@ pub fn split_point(messages: &[Message]) -> usize {
 /// Drops `message`'s reasoning; false when that leaves an assistant message empty, so it goes too.
 pub fn drop_reasoning(message: &mut Message) -> bool {
     match message {
-        Message::Assistant { content, .. } => {
-            content.retain(|part| !matches!(part, AssistantContent::Reasoning(_)));
-            !content.is_empty()
+        Message::Assistant(turn) => {
+            turn.content
+                .retain(|part| !matches!(part, AssistantContent::Reasoning(_)));
+            !turn.content.is_empty()
         }
         _ => true,
     }
@@ -206,15 +222,16 @@ pub fn transcript(messages: &[Message]) -> String {
                     }
                 }
             }
-            Message::Assistant { content, .. } => {
-                for part in content {
+            Message::Assistant(turn) => {
+                for part in &turn.content {
                     match part {
                         AssistantContent::Text(text) => {
                             out.push(format!("Assistant: {}", text.text()));
                         }
                         AssistantContent::ToolCall(call) => out.push(format!(
                             "Assistant called {}: {}",
-                            call.function.name, call.function.arguments
+                            call.function.name,
+                            call.function.raw_arguments()
                         )),
                         _ => {}
                     }
@@ -249,6 +266,19 @@ mod tests {
         let big = estimate_tokens(&[image(3_000_000)]);
         assert_eq!(small, big);
         assert!((IMAGE_TOKENS..IMAGE_TOKENS + 100).contains(&big), "{big}");
+    }
+
+    #[test]
+    fn estimate_counts_a_block_once() {
+        let text = "x".repeat(3_000);
+        let plain = AssistantContent::text(&text);
+        let native = plain
+            .clone()
+            .with_native(serde_json::json!({"type": "text", "text": text}));
+        assert_eq!(
+            estimate_tokens(&[Message::from(plain)]),
+            estimate_tokens(&[Message::from(native)])
+        );
     }
 
     fn turn(prompt: &str, reply: &str) -> [Message; 2] {
@@ -287,6 +317,11 @@ mod tests {
     fn trim_old_cuts_turns_before_the_full_ones() {
         let long = format!("start{}end", "字".repeat(MAX_TOOL_OUTPUT_CHARS * 3));
         let round = |prompt: &str, tool: &str| {
+            let tool = rig_core::message::ToolName::new(tool).unwrap();
+            let call = rig_core::message::ToolCall::from_wire(
+                "c",
+                rig_core::message::ToolFunction::new(tool, serde_json::json!({})),
+            );
             vec![
                 Message::User {
                     content: vec![
@@ -294,21 +329,11 @@ mod tests {
                         UserContent::Image(rig_core::message::Image::default()),
                     ],
                 },
-                Message::Assistant {
-                    id: None,
-                    content: vec![
-                        AssistantContent::reasoning("thinking"),
-                        AssistantContent::tool_call("c", tool, serde_json::json!({})),
-                    ],
-                },
-                Message::User {
-                    content: vec![UserContent::tool_result_for(
-                        rig_core::message::ToolCallId::mint(),
-                        None,
-                        tool,
-                        vec![ToolResultContent::text(long.clone())],
-                    )],
-                },
+                Message::from(vec![
+                    AssistantContent::reasoning("thinking"),
+                    AssistantContent::ToolCall(call.clone()),
+                ]),
+                Message::from(call.result(vec![ToolResultContent::text(long.clone())])),
                 Message::assistant("answer"),
             ]
         };
@@ -337,8 +362,8 @@ mod tests {
         // stays.
         assert!(matches!(&trimmed[0], Message::User { content }
                 if matches!(&content[1], UserContent::Text(t) if t.text() == IMAGE_GONE)));
-        assert!(matches!(&trimmed[1], Message::Assistant { content, .. }
-                if matches!(content[..], [AssistantContent::ToolCall(_)])));
+        assert!(matches!(&trimmed[1], Message::Assistant(turn)
+                if matches!(turn.content[..], [AssistantContent::ToolCall(_)])));
         assert!(is_cut(result(&trimmed[2]).expect("old tool result")));
         // The whole turns go out as stored, except the snapshot the current turn's replaced.
         assert!(is_cut(result(&trimmed[6]).expect("replaced snapshot")));
@@ -354,6 +379,6 @@ mod tests {
         assert_eq!(text, "User: hi\n\nAssistant: hello");
         let [summary, ack] = summary_messages(" s ");
         assert!(!starts_turn(&summary));
-        assert!(matches!(ack, Message::Assistant { .. }));
+        assert!(matches!(ack, Message::Assistant(_)));
     }
 }
