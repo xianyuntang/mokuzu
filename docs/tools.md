@@ -130,8 +130,9 @@ Searches messages that are no longer in the model's context:
   scheduled runs.
 
 It finds messages that contain every word of the query, in any language (Chinese and Japanese
-need no word splitting; ASCII case is ignored), newest first. It returns 10 hits of up to 500
-characters each. It matches what you and the model wrote, not tool output. Messages saved before 0.5.32 are found only in their own conversation.
+need no word splitting; ASCII case is ignored), newest first. It returns pages of 10 hits, up to
+500 characters each, and can be limited to a range of dates in the configured `timezone`. There is
+no age limit. It matches what you and the model wrote, not tool output. Messages saved before 0.5.32 are found only in their own conversation.
 
 ### `skill`
 

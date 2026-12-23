@@ -283,7 +283,7 @@ struct Request<'a> {
 }
 
 /// The `YYYY-MM-DD` date in `args[key]`, if given.
-fn date(args: &Value, key: &str) -> std::result::Result<Option<NaiveDate>, String> {
+pub fn date(args: &Value, key: &str) -> std::result::Result<Option<NaiveDate>, String> {
     let Some(text) = args[key].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(None);
     };

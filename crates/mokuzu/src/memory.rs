@@ -1,11 +1,14 @@
 //! Long-term memory: short facts the agent saves itself about its owner, shared by every
 //! conversation and loaded before every turn.
 
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, TimeZone as _, Utc};
+use chrono_tz::Tz;
 use serde_json::{Value, json};
 
 use rig_core::completion::ToolDefinition;
 
 use crate::db::{Hit, Memory};
+use crate::search;
 
 /// Total characters across all entries; everything here rides along in every request.
 // ponytail: fixed budget; make it configurable if people hit it.
@@ -74,20 +77,37 @@ pub fn history_tool() -> ToolDefinition {
                   the user (other threads, DMs, voice calls, scheduled runs). Use it when the \
                   user refers to something from before that you cannot see. Finds messages \
                   containing every word of `query` (any language, ASCII case ignored), newest \
-                  first. Covers what the user and you wrote, not tool output."
+                  first, a page at a time. For something from a while ago, narrow it with `after` \
+                  and `before` rather than paging through everything since. Dates and times are \
+                  in the user's time zone. Covers what the user and you wrote, not tool output."
             .to_owned(),
         json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Words to look for, separated by spaces, e.g. `貓 名字`."},
+                "after": {"type": "string", "description": "Only messages from this date on, YYYY-MM-DD."},
+                "before": {"type": "string", "description": "Only messages from before this date, YYYY-MM-DD; the day itself is left out."},
+                "page": {"type": "integer", "minimum": 1, "description": "Which page of matches, 1 (the default) being the newest."},
             },
             "required": ["query"],
         }),
     )
 }
 
-/// The words of a search_history call, or a problem for the model.
-pub fn history_terms(args: &Value) -> Result<Vec<String>, String> {
+/// One search_history call, validated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryQuery {
+    pub terms: Vec<String>,
+    /// First moment to include, written like `messages.created_at` so the two compare as text.
+    pub after: Option<String>,
+    /// First moment to leave out.
+    pub before: Option<String>,
+    /// Pages of newer matches to skip.
+    pub skip_pages: u32,
+}
+
+/// The search a search_history call asks for, its dates read in `zone`, or a problem for the model.
+pub fn history_query(args: &Value, zone: Tz) -> Result<HistoryQuery, String> {
     let terms: Vec<String> = args["query"]
         .as_str()
         .unwrap_or_default()
@@ -97,29 +117,85 @@ pub fn history_terms(args: &Value) -> Result<Vec<String>, String> {
     if terms.is_empty() {
         return Err("`query` needs at least one word".to_owned());
     }
-    Ok(terms)
+    let (after, before) = (search::date(args, "after")?, search::date(args, "before")?);
+    if let (Some(after), Some(before)) = (after, before)
+        && after >= before
+    {
+        return Err(format!(
+            "`after` ({after}) must be earlier than `before` ({before}), whose own day is left out"
+        ));
+    }
+    let page = match &args["page"] {
+        Value::Null => 1,
+        page => page
+            .as_u64()
+            .and_then(|page| u32::try_from(page).ok())
+            .filter(|page| *page > 0)
+            .ok_or("`page` must be a whole number from 1")?,
+    };
+    Ok(HistoryQuery {
+        terms,
+        after: after.map(|date| day_start(date, zone)).transpose()?,
+        before: before.map(|date| day_start(date, zone)).transpose()?,
+        skip_pages: page - 1,
+    })
 }
 
-/// Search hits as the model sees them.
-pub fn render_hits(hits: &[Hit]) -> String {
+/// When `date` begins in `zone`, written like `messages.created_at`.
+fn day_start(date: NaiveDate, zone: Tz) -> Result<String, String> {
+    let midnight = date.and_time(NaiveTime::MIN);
+    zone.from_local_datetime(&midnight)
+        .earliest()
+        // Some zones start daylight saving at midnight, so that day begins at 01:00.
+        .or_else(|| {
+            zone.from_local_datetime(&(midnight + TimeDelta::hours(1)))
+                .earliest()
+        })
+        .map(|start| {
+            start
+                .with_timezone(&Utc)
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string()
+        })
+        .ok_or_else(|| format!("{date} does not exist in this time zone"))
+}
+
+/// One page of search hits as the model sees them, their times in `zone`; `more` says whether
+/// older ones follow.
+pub fn render_hits(hits: &[Hit], query: &HistoryQuery, more: bool, zone: Tz) -> String {
     if hits.is_empty() {
-        return "no earlier messages match".to_owned();
+        return if query.skip_pages > 0 {
+            "no more matches".to_owned()
+        } else {
+            "no earlier messages match".to_owned()
+        };
     }
-    hits.iter()
+    let mut blocks: Vec<String> = hits
+        .iter()
         .map(|hit| {
             let place = if hit.here {
                 ""
             } else {
                 ", another conversation"
             };
-            let mut line = format!("[{} {}{place}] {}", hit.at, hit.role, shorten(&hit.text));
+            let at = DateTime::parse_from_rfc3339(&hit.at).map_or_else(
+                |_| hit.at.clone(),
+                |at| at.with_timezone(&zone).format("%Y-%m-%d %H:%M").to_string(),
+            );
+            let mut line = format!("[{at} {}{place}] {}", hit.role, shorten(&hit.text));
             if let Some(reply) = &hit.reply {
                 line.push_str(&format!("\n[reply] {}", shorten(reply)));
             }
             line
         })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .collect();
+    if more {
+        blocks.push(format!(
+            "(older matches follow: page {})",
+            u64::from(query.skip_pages) + 2
+        ));
+    }
+    blocks.join("\n\n")
 }
 
 /// `text` cut to `HIT_CHARS` characters.
@@ -235,6 +311,69 @@ mod tests {
             id,
             content: content.to_owned(),
         }
+    }
+
+    #[test]
+    fn history_dates_are_the_users_days() {
+        let taipei = chrono_tz::Asia::Taipei;
+        let query = history_query(
+            &json!({"query": "貓 名字", "after": "2026-10-01", "before": "2026-10-02", "page": 3}),
+            taipei,
+        );
+        assert_eq!(
+            query,
+            Ok(HistoryQuery {
+                terms: vec!["貓".to_owned(), "名字".to_owned()],
+                after: Some("2026-09-30T16:00:00.000Z".to_owned()),
+                before: Some("2026-10-01T16:00:00.000Z".to_owned()),
+                skip_pages: 2,
+            })
+        );
+        // Clocks in Cairo jumped from 00:00 to 01:00 on this day.
+        assert_eq!(
+            history_query(
+                &json!({"query": "x", "after": "2026-04-24"}),
+                chrono_tz::Africa::Cairo
+            )
+            .map(|q| q.after),
+            Ok(Some("2026-04-23T22:00:00.000Z".to_owned()))
+        );
+        for bad in [
+            json!({"query": " "}),
+            json!({"query": "x", "after": "yesterday"}),
+            json!({"query": "x", "after": "2026-10-02", "before": "2026-10-02"}),
+            json!({"query": "x", "page": 0}),
+            json!({"query": "x", "page": -1}),
+            json!({"query": "x", "page": 1.5}),
+        ] {
+            assert!(history_query(&bad, taipei).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hits_show_local_times_and_the_next_page() {
+        let hit = Hit {
+            at: "2026-09-30T16:30:00.123Z".to_owned(),
+            role: "user".to_owned(),
+            text: "hi".to_owned(),
+            here: true,
+            reply: None,
+        };
+        let zone = chrono_tz::Asia::Taipei;
+        let first = HistoryQuery::default();
+        assert_eq!(
+            render_hits(std::slice::from_ref(&hit), &first, true, zone),
+            "[2026-10-01 00:30 user] hi\n\n(older matches follow: page 2)"
+        );
+        assert_eq!(
+            render_hits(&[hit], &first, false, zone),
+            "[2026-10-01 00:30 user] hi"
+        );
+        let second = HistoryQuery {
+            skip_pages: 1,
+            ..first
+        };
+        assert_eq!(render_hits(&[], &second, false, zone), "no more matches");
     }
 
     #[test]

@@ -716,17 +716,18 @@ impl Agent {
     }
 
     async fn search_history(&self, args: &Value, io: &mut impl Io) -> Result<String> {
-        let terms = match memory::history_terms(args) {
-            Ok(terms) => terms,
+        let zone = self.config.timezone;
+        let query = match memory::history_query(args, zone) {
+            Ok(query) => query,
             Err(problem) => return Ok(format!("error: {problem}")),
         };
-        io.note(&format!("🔎 searching history: {}", terms.join(" ")))
+        io.note(&format!("🔎 searching history: {}", query.terms.join(" ")))
             .await?;
-        let hits = self
+        let (hits, more) = self
             .db
-            .search(self.conversation_id, terms, memory::HISTORY_HITS)
+            .search(self.conversation_id, query.clone(), memory::HISTORY_HITS)
             .await?;
-        Ok(memory::render_hits(&hits))
+        Ok(memory::render_hits(&hits, &query, more, zone))
     }
 
     /// Runs one skill tool call; saving and removing need the user's approval. Problems go back

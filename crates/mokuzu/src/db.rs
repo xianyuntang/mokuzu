@@ -11,7 +11,7 @@ use rusqlite_migration::Migrations;
 use serde_json::Value;
 
 use crate::cron::NewJob;
-use crate::memory::Edit;
+use crate::memory::{Edit, HistoryQuery};
 
 /// One `<number>-<name>/up.sql` per migration, applied in number order; `user_version` records how
 /// many have run. Add a directory with the next number; never edit one that shipped.
@@ -315,15 +315,15 @@ impl Db {
         .await
     }
 
-    /// Messages out of the conversation's context whose text contains every one of `terms`
-    /// (ignoring ASCII case), newest first: its archived ones, and turns of every other
-    /// conversation.
+    /// Messages out of the conversation's context that match `query`, containing every one of its
+    /// terms (ignoring ASCII case), newest first: its archived ones, and turns of every other
+    /// conversation. Returns one page of `page_size`, and whether older matches follow it.
     pub async fn search(
         &self,
         conversation_id: i64,
-        terms: Vec<String>,
-        limit: usize,
-    ) -> Result<Vec<Hit>> {
+        query: HistoryQuery,
+        page_size: usize,
+    ) -> Result<(Vec<Hit>, bool)> {
         self.with_conn(move |conn| {
             // Tool rounds have no text, so the next assistant row with text is the answer.
             let mut sql = "SELECT messages.created_at, messages.role, message_text.text,
@@ -343,13 +343,25 @@ impl Db {
             // The trigram index serves LIKE for terms of three or more characters; shorter
             // ones scan the candidate rows.
             let mut values = vec![rusqlite::types::Value::from(conversation_id)];
-            for term in terms {
+            for term in query.terms {
                 sql.push_str(" AND message_text.text LIKE ?");
                 let term = term.replace(['%', '_'], "");
                 values.push(format!("%{term}%").into());
             }
-            sql.push_str(" ORDER BY messages.id DESC LIMIT ?");
-            values.push(i64::try_from(limit)?.into());
+            for (condition, bound) in [
+                (" AND messages.created_at >= ?", query.after),
+                (" AND messages.created_at < ?", query.before),
+            ] {
+                if let Some(bound) = bound {
+                    sql.push_str(condition);
+                    values.push(bound.into());
+                }
+            }
+            sql.push_str(" ORDER BY messages.id DESC LIMIT ? OFFSET ?");
+            let page = i64::try_from(page_size)?;
+            // One more than a page tells whether another follows.
+            values.push((page + 1).into());
+            values.push((page * i64::from(query.skip_pages)).into());
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
                 Ok(Hit {
@@ -360,7 +372,10 @@ impl Db {
                     reply: row.get(4)?,
                 })
             })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let mut hits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let more = hits.len() > page_size;
+            hits.truncate(page_size);
+            Ok((hits, more))
         })
         .await
     }
@@ -664,12 +679,14 @@ mod tests {
         db.append(other.id, vec![text("user", "別的對話")])
             .await
             .expect("append");
-        let search = |terms: &[&str]| {
-            db.search(
-                conversation.id,
-                terms.iter().map(|t| (*t).to_owned()).collect(),
-                10,
-            )
+        let search = async |terms: &[&str]| {
+            let query = HistoryQuery {
+                terms: terms.iter().map(|t| (*t).to_owned()).collect(),
+                ..HistoryQuery::default()
+            };
+            db.search(conversation.id, query, 10)
+                .await
+                .map(|(hits, _)| hits)
         };
         assert!(
             search(&["貓咪"]).await.expect("search").is_empty(),
@@ -697,6 +714,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_pages_within_a_date_range() {
+        let db = Db::open_in_memory().expect("open");
+        let here = db.conversation("discord:1").await.expect("conversation").id;
+        let thread = db.conversation("discord:2").await.expect("conversation").id;
+        let days: Vec<Value> = (1..=6)
+            .map(|day| json!({"role": "user", "content": [{"type": "text", "text": format!("report {day}")}]}))
+            .collect();
+        db.append(thread, days).await.expect("append");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE messages SET created_at = printf('2026-10-%02dT00:00:00.000Z', id)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("dates");
+        let page = async |skip_pages| {
+            let query = HistoryQuery {
+                terms: vec!["report".to_owned()],
+                after: Some("2026-10-02T00:00:00.000Z".to_owned()),
+                before: Some("2026-10-06T00:00:00.000Z".to_owned()),
+                skip_pages,
+            };
+            let (hits, more) = db.search(here, query, 2).await.expect("search");
+            (
+                hits.into_iter().map(|hit| hit.text).collect::<Vec<_>>(),
+                more,
+            )
+        };
+        let texts = |texts: [&str; 2]| texts.map(str::to_owned).to_vec();
+        assert_eq!(page(0).await, (texts(["report 5", "report 4"]), true));
+        assert_eq!(
+            page(1).await,
+            (texts(["report 3", "report 2"]), false),
+            "a full last page has nothing after it"
+        );
+        assert_eq!(page(2).await, (Vec::new(), false));
+    }
+
+    #[tokio::test]
     async fn search_reaches_other_conversations_turns_only() {
         let db = Db::open_in_memory().expect("open");
         let here = db.conversation("discord:1").await.expect("conversation").id;
@@ -710,10 +768,11 @@ mod tests {
         db.rewrite(thread, vec![text("summary: 拉麵店 一蘭")])
             .await
             .expect("rewrite");
-        let hits = db
-            .search(here, vec!["拉麵店".to_owned()], 10)
-            .await
-            .expect("search");
+        let query = HistoryQuery {
+            terms: vec!["拉麵店".to_owned()],
+            ..HistoryQuery::default()
+        };
+        let (hits, _) = db.search(here, query, 10).await.expect("search");
         assert_eq!(hits.len(), 1, "only turns: {hits:?}");
         assert_eq!(
             (hits[0].text.as_str(), hits[0].here),
